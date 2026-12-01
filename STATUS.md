@@ -1,5 +1,5 @@
 # STATUS: semeval2027-task05-compartment
-Last updated: 2026-12-02. Update this file at the end of every working session.
+Last updated: 2026-12-02. Update this file at the end of every working session. Research details: RESEARCH.md.
 
 ## Task
 - SemEval-2027 Task 5: ComPartMENT: https://sites.google.com/view/semeval-compartment
