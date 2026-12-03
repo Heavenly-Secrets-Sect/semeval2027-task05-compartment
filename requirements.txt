@@ -1,0 +1,7 @@
+numpy
+pandas
+scipy
+scikit-learn
+transformers>=4.46
+sentencepiece
+protobuf

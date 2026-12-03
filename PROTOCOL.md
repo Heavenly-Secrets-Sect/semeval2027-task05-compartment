@@ -1,18 +1,24 @@
 # PROTOCOL: semeval2027-task05-compartment
-Version: v1 (set at Khởi động; bump to v2 at Chốt). Frozen: YYYY-MM-DD, commit <sha>.
+Version: v1 (set at Khoi dong; bump to v2 at Chot). Frozen: 2026-12-03, commit: see the change log first row. Items marked **[unverified]** come from memory of the task page, not from the official scorer or rules text.
 
 ## Frozen evaluation protocol (changes go in the log below, never silently)
-- Primary metric and tie-break:
-- Selection data and grouping (group by target / document / painting / scenario, never by row):
-- Dev use: repeated grouped CV on train+dev for selection; the official dev is a second check only (yes/no):
-- Seeds: exploration 3; candidates 5 (42, 123, 2024, 7, 99). Same seeds for every compared arm.
-- Selection rule: adopt a change only if the mean gain exceeds 1 SD of the reference AND the paired CI excludes 0, on grouped CV and on official dev, same direction.
-- Variant budget before Chốt: 8 (count every variant tried, failures included).
-- Confirmatory hypotheses (at most 3):
-- Final-submission rule (which system, chosen how, fixed before any test score is seen):
-- Official submission limits for this task:
+- Unit of evaluation: one (language, subtask) set = en-nn, de-nn, en-pv, de-pv. NN has two outputs (modifier rating, head rating), PV one. Ratings are context-level means in 0-5.
+- Primary metric: **target-level Spearman** `target_rho` = Spearman between the per-target mean prediction and the per-target mean gold rating (average of the two outputs for NN; then average over en/de for a task-level number). Tie-break: context-level Spearman `context_rho`. **[unverified]** The official main metric is "Spearman rho" but whether it is computed over contexts, over targets, or per target and averaged is NOT confirmed; we report all of them and decide nothing on the official reading until the Codabench scorer text is read.
+- Reported with every run: `target_rho`, `context_rho`, `within_rho` (mean over targets with >=3 contexts of the Spearman across that target's contexts; 0 when the prediction is constant within the target), `within_r_dev` (Pearson of target-mean-centred pred vs gold, pooled), `rmse` (context level). `within_rho` / `within_r_dev` are two candidate readings of the official "context-variance correlation" **[unverified]**.
+- Selection data and grouping: **repeated grouped K-fold by target** (K=5, i.e. 80/20 by target like the official split **[unverified: exact official split rule]**). Targets are shuffled with the seed and dealt round-robin into folds; a target (all its contexts) is never in train and validation at once (`compartment.cv.check_no_leak`, unit-tested). Folds are drawn separately inside every (language, task) subset with the same function for every arm, so light floors, per-language models and the multilingual model share identical folds. Never a random row-level split.
+- Pooled-OOF scoring: for each seed, the 5 held-out folds are concatenated into one out-of-fold prediction per context and every metric is computed once on it (every target appears exactly once). Per-fold metrics are also stored. Mean and SD are over the 3 seeds (the seed changes both the fold assignment and the model initialisation). "1 seed SD" in kill criteria = this SD.
+- Dev use: the official data has no labelled dev split in the files we hold (train only); grouped CV on the training files is the only selection data. If the organisers release a labelled dev set it is a second check only. **[unverified]** whether one exists.
+- Seeds: exploration 3 (42, 123, 2024); candidates 5 (42, 123, 2024, 7, 99). Same seeds for every compared arm.
+- Training budget is fixed per arm (no early stopping on the held-out fold, no epoch picking on it): epochs, lr and batch are in `compartment.encoder.default_cfg` and logged in every job.json.
+- Selection rule: adopt a change only if the mean gain exceeds 1 SD of the reference AND the paired CI excludes 0, on grouped CV (paired by target, bootstrap over targets, same folds) and, once available, on the official dev, same direction.
+- Variant budget before Chot: 8 (count every variant tried, failures included). Counted so far: light floors (4), C1 night arms are counted as ONE variant per (model, pooling variant, scope) actually completed: xlmr-base span, xlmr-base cls, xlmr-large span, mdeberta span, mdeberta cls, frozen+ridge (6 of 8). Per-language vs multilingual is counted as one variant per model/pooling.
+- Confirmatory hypotheses (at most 3): none registered yet. Everything in C1 is exploratory and carries no p-values.
+- Final-submission rule (fixed before any test score is seen): the system with the best mean `target_rho` over the 3-5 seeds of grouped CV (language-averaged within a task) among systems that pass the selection rule against the best light floor; ties within 1 seed SD go to the simpler/cheaper system. Final models are retrained on ALL training targets, with the fold-averaged-ensemble of the winning arm's seeds (average the seeds' predictions) as the submitted prediction. One system per (language, task); a multilingual model may be submitted for all four if it is not worse than per-language by more than 1 SD. Never chosen by the leaderboard.
+- Submission format: **[unverified, no trial/format file was available in the repo or data/]** assumption in `compartment.data.write_pred_tsv`: TSV `ContextID, ModAvg, HeadAvg` for NN and `ContextID, Avg` for PV, one file per set named `[lang]-[task]-pred.tsv` (e.g. `en-nn-pred.tsv`), zipped. Must be checked against the Codabench trial/format files before the practice phase closes (9 Jan **[unverified]**).
+- Official submission limits for this task: **[unverified]** (not read).
 - Exploratory work is labelled exploratory and gets no p-values. Never use a leaderboard as a dev set.
 
 ## Change log (append only)
 | Date | What changed | Why | Had results been seen? | Effect on conclusions |
 |---|---|---|---|---|
+| 2026-12-03 | v1 filled in (metrics, grouped 5-fold x seeds 42/123/2024, pooled-OOF scoring, selection and final-submission rules) | Khoi dong: training data arrived, protocol was empty | no model results; only the light-floor numbers in cycles.md C0 were computed after fixing the protocol (the floor code was run once, then the convention that a constant prediction scores 0 instead of NaN was added to `metrics.py` and `floors.py`; no other metric change) | none |

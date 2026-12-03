@@ -15,3 +15,8 @@ Stuttgart group (Miletic, Jenkins, Schulte im Walde): in-context and diachronic 
 Grouped-by-target CV (leave-targets-out) baseline; kill the LLM line if it does not beat method 1 by more than 1 SD. Never random k-fold (same target in train and validation inflates CV).
 ## Risks
 Memorising per-target means; train data needs a Codabench login; low crowdedness expected (guess).
+
+## Data findings, 2026-12-03 (from the training files; see cycles.md C0)
+- The test of "does context matter" is the within-target variance share: NN 12-32% (mostly annotator noise if about 10 raters, **[unverified]**), PV 36-48% (substantially above the noise estimate), so PV is where in-context modelling can beat a target-level lexical model.
+- Part identity is predictive: char n-gram ridge on the Mod/Head strings gets DE NN head rho 0.70 at target level; target-level baselines from lexical memory are therefore strong and any fine-tuned encoder must beat them under grouped CV.
+- The context does not mark the target; surface forms vary (inflection, German separable verbs). Span pooling needs the heuristic `spans.py` (coverage 96-100%).

@@ -1,0 +1,208 @@
+"""Encoder regressor with span pooling (or CLS) for ComPartMENT.  torch/transformers imported lazily
+so the pure-python parts of the package (and their tests) never need them.
+
+Variants
+  span: input = context only; features = mean-pooled hidden states over the target span tokens
+        [full | part1 | part2] (NN: modifier / head; PV: base / particle); falls back to part->full
+        and full->CLS when the span is not found or is truncated.
+  cls : input = "<target> </s></s> <context>" as a sentence pair; features = [CLS] only.  This is our
+        reading of the "mention-free [CLS] variant" (the model gets no pooled mention; the target is only
+        given as text).  A context-only CLS model could not know which target to rate.
+Heads: per task (nn: 2 outputs modifier+head, pv: 1 output); a multilingual model shares the encoder.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .spans import find_spans, mask_char_spans
+
+MODEL_IDS = {
+    "xlmr-base": "xlm-roberta-base",
+    "xlmr-large": "xlm-roberta-large",
+    "mdeberta": "microsoft/mdeberta-v3-base",
+}
+TASK_ID = {"nn": 0, "pv": 1}
+
+
+@dataclass
+class TrainCfg:
+    epochs: int = 4
+    lr: float = 2e-5
+    lr_head: float = 5e-4
+    batch: int = 16
+    max_len: int = 128
+    warmup: float = 0.1
+    wd: float = 0.01
+    fp16: bool = True
+    grad_ckpt: bool = False
+    freeze_word_emb: bool = True
+    clip: float = 1.0
+
+
+def default_cfg(model: str) -> TrainCfg:
+    if model == "xlmr-large":
+        return TrainCfg(epochs=3, lr=1e-5, grad_ckpt=True)
+    return TrainCfg()
+
+
+# ---------------------------------------------------------------- encoding (needs only a fast tokenizer)
+def encode_frame(tok, df, variant: str, max_len: int = 128):
+    """Return dict of lists: input_ids, attention_mask, masks (n,3,L as list of 3 lists), n_fallback."""
+    ids, att, masks, nfb = [], [], [], 0
+    for r in df.itertuples():
+        if variant == "cls":
+            enc = tok(r.target, r.text, truncation="only_second", max_length=max_len, return_offsets_mapping=True)
+            L = len(enc["input_ids"])
+            m = [[0.0] * L, [0.0] * L, [0.0] * L]
+        else:
+            enc = tok(r.text, truncation=True, max_length=max_len, return_offsets_mapping=True)
+            L = len(enc["input_ids"])
+            sp = find_spans(r.target, r.part1, r.part2, r.text, r.task, r.lang)
+            off = enc["offset_mapping"]
+            m = [[0.0] * L, [0.0] * L, [0.0] * L]
+            if sp:
+                for j, key in enumerate(("full", "part1", "part2")):
+                    m[j] = [float(x) for x in mask_char_spans(off, sp.get(key, []))]
+            if sum(m[0]) == 0:  # span missing or truncated: CLS fallback
+                m[0][0] = 1.0
+                nfb += 1
+            for j in (1, 2):
+                if sum(m[j]) == 0:
+                    m[j] = list(m[0])
+        ids.append(enc["input_ids"]); att.append(enc["attention_mask"]); masks.append(m)
+    return {"input_ids": ids, "attention_mask": att, "masks": masks, "n_fallback": nfb}
+
+
+def _collate(enc, idx, pad_id, y, ymask, task_ids):
+    import torch
+    L = max(len(enc["input_ids"][i]) for i in idx)
+    B = len(idx)
+    ii = torch.full((B, L), pad_id, dtype=torch.long)
+    aa = torch.zeros((B, L), dtype=torch.long)
+    mm = torch.zeros((B, 3, L))
+    for b, i in enumerate(idx):
+        n = len(enc["input_ids"][i])
+        ii[b, :n] = torch.tensor(enc["input_ids"][i]); aa[b, :n] = 1
+        mm[b, :, :n] = torch.tensor(enc["masks"][i])
+    out = {"input_ids": ii, "attention_mask": aa, "masks": mm, "task": torch.tensor([task_ids[i] for i in idx])}
+    if y is not None:
+        out["y"] = torch.tensor(y[idx], dtype=torch.float32)
+        out["ymask"] = torch.tensor(ymask[idx], dtype=torch.float32)
+    return out
+
+
+def build_model(name_or_path: str, variant: str, cfg: TrainCfg, backbone=None):
+    import torch
+    from torch import nn
+    from transformers import AutoModel
+
+    class Reg(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.enc = backbone if backbone is not None else AutoModel.from_pretrained(name_or_path)
+            H = self.enc.config.hidden_size
+            self.k = 3 if variant == "span" else 1
+            self.drop = nn.Dropout(0.1)
+            self.head_nn = nn.Linear(self.k * H, 2)
+            self.head_pv = nn.Linear(self.k * H, 1)
+
+        def features(self, input_ids, attention_mask, masks):
+            h = self.enc(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            if self.k == 1:
+                return h[:, 0]
+            h = h.float() if h.dtype != torch.float32 else h
+            outs = []
+            for j in range(3):
+                w = masks[:, j].to(h.dtype)
+                outs.append((h * w.unsqueeze(-1)).sum(1) / w.sum(1, keepdim=True).clamp(min=1.0))
+            return torch.cat(outs, -1)
+
+        def forward(self, input_ids, attention_mask, masks, task):
+            f = self.drop(self.features(input_ids, attention_mask, masks).float())
+            a = self.head_nn(f)
+            b = torch.cat([self.head_pv(f), torch.zeros_like(a[:, :1])], -1)
+            return torch.where((task == 0).unsqueeze(-1), a, b)
+
+    m = Reg()
+    if cfg.freeze_word_emb:
+        for n, p in m.enc.named_parameters():
+            if "word_embeddings" in n:
+                p.requires_grad = False
+    if cfg.grad_ckpt:
+        m.enc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return m
+
+
+def targets_matrix(df):
+    """y (n,2) and mask (n,2); PV rows only have column 0."""
+    y = np.zeros((len(df), 2)); ym = np.zeros((len(df), 2))
+    y[:, 0] = df["y1"].to_numpy(); ym[:, 0] = 1
+    nn = (df["task"] == "nn").to_numpy()
+    y[nn, 1] = df.loc[nn, "y2"].to_numpy(); ym[nn, 1] = 1
+    return y, ym
+
+
+def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg, seed: int, log=print, backbone=None,
+                device=None):
+    """Train on rows tr_idx, predict rows te_idx.  Returns (pred (len(te),2) in rating units, info dict)."""
+    import torch
+    from torch import nn
+    torch.manual_seed(seed); np.random.seed(seed)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = cfg.fp16 and device == "cuda"
+    y, ym = targets_matrix(df)
+    task_ids = df["task"].map(TASK_ID).to_numpy()
+    # z-score per (task, column) with TRAIN stats only
+    mu, sd = {}, {}
+    for t in (0, 1):
+        for c in (0, 1):
+            sel = tr_idx[(task_ids[tr_idx] == t) & (ym[tr_idx, c] > 0)]
+            mu[t, c] = float(y[sel, c].mean()) if len(sel) else 0.0
+            sd[t, c] = float(y[sel, c].std()) if len(sel) > 1 and y[sel, c].std() > 0 else 1.0
+    mu_row = np.array([[mu[t, 0], mu[t, 1]] for t in task_ids]); sd_row = np.array([[sd[t, 0], sd[t, 1]] for t in task_ids])
+    yz = (y - mu_row) / sd_row
+
+    model = build_model(MODEL_IDS.get(model_name, model_name), variant, cfg, backbone=backbone).to(device)
+    heads = [p for n, p in model.named_parameters() if n.startswith("head") and p.requires_grad]
+    body = [p for n, p in model.named_parameters() if not n.startswith("head") and p.requires_grad]
+    opt = torch.optim.AdamW([{"params": body, "lr": cfg.lr}, {"params": heads, "lr": cfg.lr_head}], weight_decay=cfg.wd)
+    steps_per_epoch = int(np.ceil(len(tr_idx) / cfg.batch)); total = steps_per_epoch * cfg.epochs
+    wu = max(1, int(cfg.warmup * total))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / wu, max(0.0, (total - s) / max(1, total - wu))))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    pad = tok.pad_token_id
+    rng = np.random.RandomState(seed)
+    t0 = time.time()
+    for ep in range(cfg.epochs):
+        model.train(); perm = rng.permutation(tr_idx); tot, nb = 0.0, 0
+        for s in range(0, len(perm), cfg.batch):
+            b = _collate(enc, perm[s:s + cfg.batch], pad, yz, ym, task_ids)
+            b = {k: v.to(device) for k, v in b.items()}
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+                out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
+            loss = (((out.float() - b["y"]) ** 2) * b["ymask"]).sum() / b["ymask"].sum().clamp(min=1.0)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward(); scaler.unscale_(opt)
+            nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
+            scaler.step(opt); scaler.update(); sched.step()
+            tot += float(loss); nb += 1
+        log(f"  epoch {ep + 1}/{cfg.epochs} train_loss {tot / max(nb, 1):.4f} t={time.time() - t0:.0f}s")
+    model.eval(); preds = np.zeros((len(te_idx), 2))
+    order = np.argsort([len(enc["input_ids"][i]) for i in te_idx])
+    with torch.no_grad():
+        for s in range(0, len(order), 64):
+            ii = te_idx[order[s:s + 64]]
+            b = _collate(enc, ii, pad, None, None, task_ids)
+            b = {k: v.to(device) for k, v in b.items()}
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+                out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
+            preds[order[s:s + 64]] = out.float().cpu().numpy()
+    preds = preds * sd_row[te_idx] + mu_row[te_idx]
+    info = {"train_s": time.time() - t0, "pred_sd": float(preds[:, 0].std()), "collapsed": bool(preds[:, 0].std() < 0.02)}
+    del model, opt
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    return preds, info
