@@ -1,3 +1,3 @@
 tag,sha,cycle,round,session,version,stage,account,status,exit_code,wall_hours,started,finished,flags,result_zip,notes
-c1-night-001,cbd1e78,c1,1,1,1,c1_night,KIETNT,done,,3.33,2026-12-03T03:55Z,2026-12-03T07:15Z,,c1_night_s1.zip,
-c1-night-001,cbd1e78,c1,1,2,1,c1_night,BI12,done,,1.33,2026-12-03T03:55Z,2026-12-03T05:20Z,,c1_night_s2.zip,
+c1-night-001,cbd1e78,c1,1,1,1,c1_night,KIETNT,done,0,3.27,2026-12-03T03:55Z,2026-12-03T07:15Z,"KILL,TRACEBACK",c1_night_s1.zip,
+c1-night-001,cbd1e78,c1,1,2,1,c1_night,BI12,done,0,1.15,2026-12-03T03:55Z,2026-12-03T05:20Z,"KILL,TRACEBACK",c1_night_s2.zip,
