@@ -138,12 +138,12 @@ nvidia-smi -L | grep -q GPU || { echo "no GPU" >&2; exit 2; }
 # ---- setup (bounded): pip, private data download with the bot-injected HF_TOKEN (outside $WORK), then drop the token
 case "$STAGE" in
   c1_*|c2_*)
-    timeout 1500 pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
+    env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 1500 pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
     if [ "$STAGE" = "c2_r1" ] || [ "$STAGE" = "c2_smoke" ]; then
       if [ "$SESSION" = "5" ]; then
-        timeout 900 pip install -q "peft>=0.13" "bitsandbytes>=0.45" || echo "WARN peft/bitsandbytes install failed (the smoke gate will fail on the LLM)"
-        timeout 600 pip install -q lightgbm || echo "WARN lightgbm install failed (gbm arms fall back to sklearn HGB, logged)"
-        timeout 600 pip install -q wordfreq || echo "WARN wordfreq install failed (frequency features are zeros, logged)"
+        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 900 pip install -q "peft>=0.13" "bitsandbytes>=0.45" || echo "WARN peft/bitsandbytes install failed (the smoke gate will fail on the LLM)"
+        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 600 pip install -q lightgbm || echo "WARN lightgbm install failed (gbm arms fall back to sklearn HGB, logged)"
+        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 600 pip install -q wordfreq || echo "WARN wordfreq install failed (frequency features are zeros, logged)"
       fi
     fi
     if [ -z "${COMPARTMENT_DATA:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
