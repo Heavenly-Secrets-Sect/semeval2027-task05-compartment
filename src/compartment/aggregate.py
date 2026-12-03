@@ -86,7 +86,8 @@ def kill_check(arms, floor_summary, require_seeds=3, ft_prefix=None):
             if "__frozen__" in arm:
                 continue
             m, sd, n = task_score(subs, task)
-            if n >= require_seeds and m == m:
+            need = 2 if "large" in arm else require_seeds   # xlmr-large only gets 2 seeds in session 1 and 1 in session 2
+            if n >= need and m == m:
                 cands.append((m, sd, n, arm))
         if not cands or task not in fl:
             res["tasks"][task] = {"status": "NO_DATA"}
@@ -101,6 +102,8 @@ def kill_check(arms, floor_summary, require_seeds=3, ft_prefix=None):
     beats = [v.get("beats") for v in res["tasks"].values() if "beats" in v]
     if all(st):
         res["verdict"] = "NO_DATA"
+    elif any(st):
+        res["verdict"] = "INCONCLUSIVE: one task has no usable fine-tuned arm (NO_DATA); do not park fine-tuning on the other task alone"
     elif not any(beats):
         res["verdict"] = "KILL: fine-tuning does not beat the best light floor by >1 seed SD for NN and PV -> park fine-tuning, write up floors"
     else:

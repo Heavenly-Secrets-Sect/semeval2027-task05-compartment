@@ -17,7 +17,7 @@ Last updated: 2026-12-03. Update this file at the end of every working session. 
 
 ## Current state
 - Phase: Khoi dong, C0 done locally (light floors), C1 (stage `c1_night`) PREPARED, not run, not released.
-- Light-floor grouped-CV numbers (target-level Spearman, mean±SD over 3 seeds; best non-oracle floor = char n-gram ridge on the part strings): EN NN 0.382±0.019, DE NN 0.471±0.009, EN PV 0.324±0.033, DE PV 0.022±0.036 (char n-grams carry no signal for DE PV; note the "ridge on the target" overfits: RMSE not better than constant). Oracle target mean (upper bound for any target-only system): context-level rho 0.78 / 0.85 / 0.70 / 0.80.
+- Light-floor grouped-CV numbers (target-level Spearman, mean±SD over 3 seeds; best non-oracle floor per set: char n-gram ridge on the part strings (Mod/Head or Base/Particle) except DE PV, where the best is `ridge_char_target` at 0.022 and the parts floor is -0.035): EN NN 0.382±0.019, DE NN 0.471±0.009, EN PV 0.324±0.033, DE PV 0.022±0.036 (char n-grams carry no signal for DE PV; note the "ridge on the target" overfits: RMSE not better than constant). Oracle target mean (upper bound for any target-only system): context-level rho 0.78 / 0.85 / 0.70 / 0.80.
 
 ## Next step
 1. USER: decide how the gated training data reaches Kaggle (it is not in the public repo and must not be committed). The stage looks for `COMPARTMENT_DATA`, then `/kaggle/input/*/{lang}-{task}-train.tsv` (attach a private Kaggle dataset to the CI notebook), else the smoke gate fails in minutes with "DATA NOT FOUND". Releasing without this = a wasted failed session.

@@ -43,6 +43,7 @@ case "$STAGE" in
     CUDA_VISIBLE_DEVICES=0 python3 -m compartment.stage smoke --out "$PACK" --session "$SESSION"
     if [ "$STAGE" = "c1_night" ]; then
       pids=(); rc=0
+      rm -rf "$PACK/claims"   # a rerun in the same dir must not skip jobs that an earlier cut-short run had claimed
       for ((g=0; g<NG; g++)); do
         CUDA_VISIBLE_DEVICES=$g python3 -m compartment.stage work --out "$PACK" --session "$SESSION" --worker "$g" --workers "$NG" & pids+=($!)
       done
