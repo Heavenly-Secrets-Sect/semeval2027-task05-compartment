@@ -1,5 +1,5 @@
 # STATUS: semeval2027-task05-compartment
-Last updated: 2026-12-03. Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
+Last updated: 2026-12-03 (c2-r1 built). Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
 
 ## Task
 - SemEval-2027 Task 5: ComPartMENT: https://sites.google.com/view/semeval-compartment
@@ -22,10 +22,11 @@ Last updated: 2026-12-03. Update this file at the end of every working session. 
 - Light-floor grouped-CV numbers (target-level Spearman, mean±SD over 3 seeds; best non-oracle floor per set: char n-gram ridge on the part strings (Mod/Head or Base/Particle) except DE PV, where the best is `ridge_char_target` at 0.022 and the parts floor is -0.035): EN NN 0.382±0.019, DE NN 0.471±0.009, EN PV 0.324±0.033, DE PV 0.022±0.036 (char n-grams carry no signal for DE PV; note the "ridge on the target" overfits: RMSE not better than constant). Oracle target mean (upper bound for any target-only system): context-level rho 0.78 / 0.85 / 0.70 / 0.80.
 
 ## Next step
-1. DONE: C1 ingested (cycles.md C1, runs.csv `C1-*`, PAPER_PLAN.md table status). Data path via the private HF dataset worked on Kaggle (`kietnt0603/semeval2027-task05-compartment-data`, read with the bot-injected HF_TOKEN, outside the zip; zips verified free of data and token).
-2. Fix (CPU-testable): load fine-tuned backbones in fp32 (`dtype=torch.float32` or `.float()`), the frozen PV 1-D bug, and fine-tune 1 step per backbone in the smoke gate.
-3. Prepare c2-r1 (PAPER_PLAN.md section 8): PD head on xlmr-large, multilingual scope (chosen backbone), plus mdeberta span multi 3 seeds as a backbone check, `classical_plus`, frozen PV rerun. Measured cost: xlmr-base about 0.49 GPU-h per (variant, seed, 5 scopes), xlmr-large about 1.4 GPU-h per seed.
-4. User: Codabench metric / format / dates check (open questions below) before c2-r1 is registered.
+1. DONE: C1 ingested (cycles.md C1, runs.csv `C1-*`). Data path via the private HF dataset works on Kaggle.
+2. DONE (2026-12-03, CPU-tested, 41 unit tests): fixes (fp32 fine-tuned backbones + `assert_fp32_trainable`, frozen PV 1-D bug, per-family smoke fits) and the mandatory harness fix (absolute HARD_STOP = start + budget - 1.25 h, measured-prior x 1.3 start rule, atomic partial zip after every unit, `timeout` + TERM trap, setsid background groups, heartbeat).
+3. BUILT, NOT RELEASED: c2-r1 (stage `c2_r1`, 6 sessions, budget_hours 9; cycles.md C2 lists session -> arms and GPU-h; about 26 GPU-h central). Release with `gh release create c2-r1 --target main ...` after the owner's go (CLAUDE.md: no release without asking).
+4. After the round: fetch the zips, unzip C1 and C2 runs, run `python -I scripts/compare_runs.py --runs <dirs> --ref xlmr-large__span__multi --out results/c2_compare`, decide H2 per cycles.md C2, fill runs.csv / PAPER_PLAN.
+5. User: Codabench metric / format / dates check, and the transductive-use rule (open question 6).
 
 ## Open questions and unverified items (user to check on Codabench page 17971)
 1. Exact metric definitions: is Spearman over all contexts or per target (or averaged over targets)? What exactly is the "context-variance correlation"? RMSE on raw ratings? Are the NN modifier and head rankings scored separately and averaged? Is there one overall leaderboard score and how are EN/DE/NN/PV combined?
@@ -33,3 +34,4 @@ Last updated: 2026-12-03. Update this file at the end of every working session. 
 3. Rules for LLMs: are open-weights LLMs fine, are commercial APIs banned or only discouraged; must external models be documented; are published ratings of the targets forbidden (including pretrained models trained on them); is a system description paper required.
 4. Is the test split exactly 80/20 by target and disjoint from the training targets, are test contexts given with the same columns (no gold), and is there a labelled dev set; exact dates (practice end, evaluation window).
 5. Data license and whether the files may be uploaded to a private Kaggle dataset.
+6. Rules: may a system use the OTHER (unlabelled) test contexts of the same test target at prediction time (transductive set pooling, arm `pd_pooled`)? Needed before `pd_pooled` can be submitted; it does not block running it.

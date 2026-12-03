@@ -1,47 +1,154 @@
 #!/usr/bin/env bash
-# One Kaggle session. Contract: resume-safe, exactly one zip in $CI_OUTPUT_DIR, non-zero exit on failure.
-# Launcher clones the repo into /kaggle/temp/repo; nothing is installed yet.
+# One Kaggle session.  Contract: resume-safe, one final zip in $CI_OUTPUT_DIR (plus a rolling *_partial.zip while it runs),
+# non-zero exit on failure.  The launcher clones the repo into /kaggle/temp/repo; nothing is installed yet.
+#
+# Harness (BIG-ROUND brief; a session killed at Kaggle's hard limit must still leave results):
+#   SESSION_T0 is taken on the first line; HARD_STOP = SESSION_T0 + (BUDGET_HOURS - 1.25) h (the bot's hard limit is
+#   budget_hours + 0.5 h).  Python workers never START a unit whose measured prior x 1.3 would cross HARD_STOP
+#   (compartment/harness.py).  After every unit (and every 10 min from the wait loop) an atomic
+#   <stage>_s<k>_partial.zip (results + logs only) is written to $OUT; the final <stage>_s<k>.zip or _FAILED.zip replaces
+#   it.  The main work runs under `timeout` until HARD_STOP + 30 min; TERM is trapped and still zips.  Background
+#   processes run under setsid and their process groups are killed at the end instead of an unbounded wait.
+[ "${_C_INNER:-0}" = "1" ] || SESSION_T0="$(date +%s)"   # FIRST statement; the inner body inherits the outer T0
 set -euo pipefail
 SESSION="${1:?session}"
 STAGE="${STAGE:-smoke}"
 OUT="${CI_OUTPUT_DIR:-/kaggle/working}"
 WORK="${CI_WORK_DIR:-/kaggle/temp/work}"
-mkdir -p "$OUT" "$WORK"
-export SESSION_T0="$(date +%s)"
-export BUDGET_HOURS="${BUDGET_HOURS:-7.5}"
-# Everything below is logged into the zip; on any non-zero exit the whole work dir is zipped as *_FAILED.zip.
-exec > >(tee -a "$WORK/session.log") 2>&1
-on_exit() {
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "FAILED rc=$rc stage=$STAGE session=$SESSION" | tee -a "$WORK/session.log" || true
-    ( cd "$WORK" && zip -qr "$OUT/${STAGE}_s${SESSION}_FAILED.zip" . ) || true
+BUDGET_HOURS="${BUDGET_HOURS:-9}"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+HARD_STOP="${HARD_STOP:-$(awk -v t="$SESSION_T0" -v b="$BUDGET_HOURS" 'BEGIN{printf "%d", t + (b - 1.25) * 3600}')}"
+case "$STAGE" in c1_*) PACK="$WORK/c1" ;; c2_*) PACK="$WORK/c2" ;; *) PACK="$WORK/$STAGE" ;; esac
+SESSION_LOG="$WORK/session.log"
+PGID_FILE="$WORK/bg_pgids"
+export SESSION_T0 BUDGET_HOURS HARD_STOP STAGE SESSION_LOG PACK OUT WORK ROOT
+export SESSION_ID="$SESSION" CI_OUTPUT_DIR="$OUT"
+export PYTHONPATH="$ROOT/src" TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
+export C2_CACHE="${C2_CACHE:-/kaggle/temp/c2cache}"   # big feature caches: never inside $PACK (never zipped)
+FINAL="${STAGE}_s${SESSION}.zip"; PARTIAL="${STAGE}_s${SESSION}_partial.zip"
+
+hb() {  # heartbeat line with elapsed and remaining time
+  local now; now=$(date +%s)
+  echo "[$(date +%H:%M:%S)] HEARTBEAT $* | elapsed $(( (now - SESSION_T0) / 60 )) min | to HARD_STOP $(( (HARD_STOP - now) / 60 )) min"
+}
+
+# ====================================================================== inner body (runs under timeout)
+if [ "${_C_INNER:-0}" = "1" ]; then
+  trap 'echo "inner: TERM received"; exit 143' TERM
+  NG=$(nvidia-smi -L | grep -c GPU); [ "$NG" -gt 2 ] && NG=2
+  bg() {  # bg <name> <cmd...>: start in its own process group (setsid) and record the group for the final kill
+    local name="$1"; shift
+    setsid "$@" & local p=$!
+    echo "$p" >> "$PGID_FILE"; echo "started $name pid/pgid $p"
+    BG_PIDS+=("$p")
+  }
+  wait_deadline() {  # wait for BG_PIDS, but never past HARD_STOP + 20 min; partial zip + heartbeat every 10 min
+    local last=0 now alive
+    while :; do
+      alive=0
+      for p in "${BG_PIDS[@]}"; do
+        if kill -0 "$p" 2>/dev/null && [ "$(ps -o stat= -p "$p" 2>/dev/null | cut -c1)" != "Z" ]; then alive=$((alive + 1)); fi
+      done
+      [ "$alive" -eq 0 ] && break
+      now=$(date +%s)
+      if [ "$now" -gt $((HARD_STOP + 1200)) ]; then echo "DEADLINE: $alive background process(es) still alive at HARD_STOP+20min: killing"; break; fi
+      if [ $((now - last)) -ge 600 ]; then
+        hb "waiting on $alive process(es)"
+        python3 -m compartment.harness zip --pack "$PACK" --out "$OUT" --name "$PARTIAL" --extra "$SESSION_LOG" > /dev/null || true
+        last=$now
+      fi
+      sleep 30
+    done
+  }
+  BG_PIDS=()
+  case "$STAGE" in
+    smoke)
+      nvidia-smi > "$PACK/gpu.txt"
+      echo "session=$SESSION stage=$STAGE sha=${CI_SHA:-unknown}" > "$PACK/info.txt"
+      ;;
+    c1_smoke|c1_night)
+      # C1 (historical, tag c1-night-001): kept runnable; see cycles.md C1.
+      CUDA_VISIBLE_DEVICES=0 python3 -m compartment.stage smoke --out "$PACK" --session "$SESSION"
+      if [ "$STAGE" = "c1_night" ]; then
+        for ((g=0; g<NG; g++)); do
+          bg "c1 worker $g" env CUDA_VISIBLE_DEVICES=$g python3 -m compartment.stage work --out "$PACK" --session "$SESSION" --worker "$g" --workers "$NG"
+        done
+        wait_deadline
+        python3 -m compartment.stage report --out "$PACK" --session "$SESSION" || echo "WARN report failed"
+      fi
+      ;;
+    c2_smoke|c2_r1)
+      # C2 (tag c2-r1): sessions 1-6, see src/compartment/c2.py and cycles.md C2.
+      hb "smoke gate start"
+      CUDA_VISIBLE_DEVICES=0 python3 -m compartment.c2 smoke --out "$PACK" --session "$SESSION"
+      hb "smoke gate passed"
+      if [ "$STAGE" = "c2_r1" ]; then
+        if [ "$SESSION" = "5" ]; then
+          CUDA_VISIBLE_DEVICES=0 python3 -m compartment.c2 prep --out "$PACK" --session "$SESSION"
+          bg "gbm (CPU)" env CUDA_VISIBLE_DEVICES="" python3 -m compartment.c2 gbm --out "$PACK" --session "$SESSION"
+        fi
+        for ((g=0; g<NG; g++)); do
+          bg "worker $g" env CUDA_VISIBLE_DEVICES=$g python3 -m compartment.c2 work --out "$PACK" --session "$SESSION" --worker "$g"
+        done
+        wait_deadline
+      fi
+      ;;
+    *) echo "unknown STAGE=$STAGE" >&2; exit 3 ;;
+  esac
+  hb "inner body done"
+  exit 0
+fi
+
+# ====================================================================== outer wrapper
+mkdir -p "$OUT" "$WORK" "$PACK" "$C2_CACHE"
+: > "$PGID_FILE"
+exec > >(tee -a "$SESSION_LOG") 2>&1
+echo "session=$SESSION stage=$STAGE sha=${CI_SHA:-unknown} budget_h=$BUDGET_HOURS SESSION_T0=$SESSION_T0 HARD_STOP=$HARD_STOP"
+
+kill_bg() {
+  [ -s "$PGID_FILE" ] || return 0
+  while read -r pg; do kill -TERM -- "-$pg" 2>/dev/null || true; done < "$PGID_FILE"
+  sleep 10
+  while read -r pg; do kill -KILL -- "-$pg" 2>/dev/null || true; done < "$PGID_FILE"
+  : > "$PGID_FILE"
+}
+write_final() {  # write_final <rc>
+  local name="$FINAL"; [ "$1" -ne 0 ] && name="${STAGE}_s${SESSION}_FAILED.zip"
+  cp "$SESSION_LOG" "$PACK/session.log" 2>/dev/null || true
+  if ! python3 -m compartment.harness zip --pack "$PACK" --out "$OUT" --name "$name" --remove "$PARTIAL"; then
+    echo "WARN python zip failed, falling back to zip(1)"
+    ( cd "$PACK" && zip -qr "$OUT/$name" . -x "claims/*" -x "*.tsv" ) || true
+    rm -f "$OUT/$PARTIAL"
   fi
+  ls -l "$OUT"
+}
+on_exit() {
+  local rc=$?
+  trap - EXIT TERM INT
+  [ "$rc" -ne 0 ] && echo "FAILED rc=$rc stage=$STAGE session=$SESSION"
+  kill_bg
+  write_final "$rc"
+  exit "$rc"
 }
 trap on_exit EXIT
+trap 'echo "outer: TERM/INT received, zipping"; exit 143' TERM INT
 
 nvidia-smi -L | grep -q GPU || { echo "no GPU" >&2; exit 2; }
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-PACK="$WORK"
+
+# ---- setup (bounded): pip, private data download with the bot-injected HF_TOKEN (outside $WORK), then drop the token
 case "$STAGE" in
-  smoke)
-    nvidia-smi > "$WORK/gpu.txt"
-    echo "session=$SESSION stage=$STAGE sha=${CI_SHA:-unknown}" > "$WORK/info.txt"
-    ;;
-  c1_smoke|c1_night)
-    # C1 (Khoi dong): fine-tuned multilingual encoders vs the light floors, grouped CV by target.
-    # Session 1 = xlmr-base (span, cls; per-language + multilingual) + frozen xlmr-base ridge + xlmr-large span tail.
-    # Session 2 = mdeberta-v3-base (span, cls) + frozen mdeberta ridge + xlmr-large span tail (other seed).
-    # The training data is login-gated and NOT in the repo: it must be provided (see STATUS.md); the smoke gate fails fast without it.
-    PACK="$WORK/c1"
-    mkdir -p "$PACK"
-    pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
-    pip install -q sentencepiece protobuf || echo "WARN sentencepiece install failed"
-    # The training data is login-gated, so it lives in a PRIVATE Hugging Face dataset and is read with the HF_TOKEN that the bot passes in
-    # (kaggle-run.yml `secrets`). The token is never printed. The files go OUTSIDE $WORK so they can never end up in a result zip.
+  c1_*|c2_*)
+    timeout 1500 pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
+    if [ "$STAGE" = "c2_r1" ] || [ "$STAGE" = "c2_smoke" ]; then
+      if [ "$SESSION" = "5" ]; then
+        timeout 900 pip install -q "peft>=0.13" "bitsandbytes>=0.45" || echo "WARN peft/bitsandbytes install failed (the smoke gate will fail on the LLM)"
+        timeout 600 pip install -q lightgbm || echo "WARN lightgbm install failed (gbm arms fall back to sklearn HGB, logged)"
+        timeout 600 pip install -q wordfreq || echo "WARN wordfreq install failed (frequency features are zeros, logged)"
+      fi
+    fi
     if [ -z "${COMPARTMENT_DATA:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
       DATA_DIR="${CI_DATA_DIR:-/kaggle/temp/hfdata}"
-      python3 - "$DATA_DIR" <<'PY' || echo "WARN HF data download failed (the smoke gate will say DATA NOT FOUND)"
+      timeout 900 python3 - "$DATA_DIR" <<'PY' || echo "WARN HF data download failed (the smoke gate will say DATA NOT FOUND)"
 import os, sys
 from huggingface_hub import snapshot_download
 p = snapshot_download(repo_id="kietnt0603/semeval2027-task05-compartment-data", repo_type="dataset",
@@ -50,29 +157,25 @@ print("hf data files:", sorted(os.listdir(os.path.join(p, "train"))))
 PY
       export COMPARTMENT_DATA="$DATA_DIR/train"
     fi
-    unset HF_TOKEN   # not needed any more: keep it out of every child process
-    export PYTHONPATH="$ROOT/src" TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
-    NG=$(nvidia-smi -L | grep -c GPU); [ "$NG" -gt 2 ] && NG=2
-    # smoke gate: non-zero exit within minutes if imports, data, tokenization, one real 1-epoch fit or the output format are broken
-    CUDA_VISIBLE_DEVICES=0 python3 -m compartment.stage smoke --out "$PACK" --session "$SESSION"
-    if [ "$STAGE" = "c1_night" ]; then
-      pids=(); rc=0
-      rm -rf "$PACK/claims"   # a rerun in the same dir must not skip jobs that an earlier cut-short run had claimed
-      for ((g=0; g<NG; g++)); do
-        CUDA_VISIBLE_DEVICES=$g python3 -m compartment.stage work --out "$PACK" --session "$SESSION" --worker "$g" --workers "$NG" & pids+=($!)
-      done
-      for p in "${pids[@]}"; do wait "$p" || rc=1; done
-      [ "$rc" -eq 0 ] || echo "WARN a worker exited non-zero (partial results are still zipped)"
-      # report: aggregates job.json files, recomputes the light floors on CPU (about 1 minute), writes KILL_VERDICT.txt
-      python3 -m compartment.stage report --out "$PACK" --session "$SESSION" || echo "WARN report failed"
-      cat "$PACK/KILL_VERDICT.txt" || true
-    fi
     ;;
-  *)
-    echo "unknown STAGE=$STAGE" >&2; exit 3 ;;
 esac
+unset HF_TOKEN HUGGING_FACE_HUB_TOKEN || true   # never needed again: no gated model in this repo's stages
+rm -rf "$PACK/claims"   # a rerun in the same dir must not skip units that a cut-short run had claimed
+hb "setup done"
 
-# Zip the stage dir (never the task data or caches).
-cp "$WORK/session.log" "$PACK/session.log" 2>/dev/null || true
-( cd "$PACK" && zip -qr "$OUT/${STAGE}_s${SESSION}.zip" . -x "claims/*" )
-ls -l "$OUT"
+# ---- main work under timeout (until HARD_STOP + 30 min, then TERM, then KILL 5 min later)
+SECS=$(( HARD_STOP + 1800 - $(date +%s) ))
+[ "$SECS" -gt 60 ] || { echo "no time left before HARD_STOP" >&2; exit 4; }
+set +e
+_C_INNER=1 timeout --signal=TERM --kill-after=300 "$SECS" bash "$ROOT/run_kaggle.sh" "$SESSION"
+rc=$?
+set -e
+[ "$rc" -eq 124 ] && echo "TIMEOUT: the main work reached HARD_STOP + 30 min and was terminated (partial results are zipped)"
+kill_bg
+if [ "$STAGE" = "c2_r1" ] || [ "$STAGE" = "c2_smoke" ]; then
+  # report: tables per arm and set (all metrics, mean±SD over seeds) + in-session paired bootstrap; bounded
+  timeout 1200 python3 -m compartment.c2 report --out "$PACK" --session "$SESSION" || echo "WARN report failed"
+  cat "$PACK/REPORT.md" 2>/dev/null || true
+fi
+hb "session end rc=$rc"
+exit "$rc"

@@ -23,6 +23,8 @@ MODEL_IDS = {
     "xlmr-base": "xlm-roberta-base",
     "xlmr-large": "xlm-roberta-large",
     "mdeberta": "microsoft/mdeberta-v3-base",
+    "e5-large": "intfloat/multilingual-e5-large",       # frozen rows only (C2); token states, no "query:" prefix
+    "labse": "sentence-transformers/LaBSE",             # frozen rows + classical type-level features (C2)
 }
 TASK_ID = {"nn": 0, "pv": 1}
 
@@ -48,9 +50,38 @@ def default_cfg(model: str) -> TrainCfg:
     return TrainCfg()
 
 
+def load_backbone_fp32(name_or_path: str):
+    """C1 bug: under transformers 5 the backbone came up in the checkpoint dtype (fp16 for mdeberta), so GradScaler
+    raised 'Attempting to unscale FP16 gradients'.  Fine-tuned weights are ALWAYS fp32; fp16 only via autocast."""
+    import torch
+    from transformers import AutoModel
+    try:
+        m = AutoModel.from_pretrained(name_or_path, dtype=torch.float32)
+    except TypeError:  # older transformers: torch_dtype
+        m = AutoModel.from_pretrained(name_or_path, torch_dtype=torch.float32)
+    return m.float()
+
+
+def assert_fp32_trainable(model) -> None:
+    import torch
+    bad = [n for n, p in model.named_parameters() if p.requires_grad and p.dtype != torch.float32]
+    if bad:
+        raise RuntimeError(f"trainable parameters not fp32 (GradScaler would fail): {bad[:3]} ... ({len(bad)})")
+
+
+def seed_all(seed: int) -> None:
+    """Seed python, numpy and torch (CPU + all GPUs).  No deterministic-algorithm flags (about 4x slower, Task 10)."""
+    import random
+    import torch
+    random.seed(seed); np.random.seed(seed % (2 ** 32)); torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 # ---------------------------------------------------------------- encoding (needs only a fast tokenizer)
-def encode_frame(tok, df, variant: str, max_len: int = 128):
-    """Return dict of lists: input_ids, attention_mask, masks (n,3,L as list of 3 lists), n_fallback."""
+def encode_frame(tok, df, variant: str, max_len: int = 128, fallback: str = "first"):
+    """Return dict of lists: input_ids, attention_mask, masks (n,3,L as list of 3 lists), n_fallback.
+    fallback: token used when the span is missing/truncated: "first" ([CLS], encoders) or "last" (causal LLMs)."""
     ids, att, masks, nfb = [], [], [], 0
     for r in df.itertuples():
         if variant == "cls":
@@ -66,8 +97,8 @@ def encode_frame(tok, df, variant: str, max_len: int = 128):
             if sp:
                 for j, key in enumerate(("full", "part1", "part2")):
                     m[j] = [float(x) for x in mask_char_spans(off, sp.get(key, []))]
-            if sum(m[0]) == 0:  # span missing or truncated: CLS fallback
-                m[0][0] = 1.0
+            if sum(m[0]) == 0:  # span missing or truncated: CLS (or last-token) fallback
+                m[0][0 if fallback == "first" else L - 1] = 1.0
                 nfb += 1
             for j in (1, 2):
                 if sum(m[j]) == 0:
@@ -97,12 +128,11 @@ def _collate(enc, idx, pad_id, y, ymask, task_ids):
 def build_model(name_or_path: str, variant: str, cfg: TrainCfg, backbone=None):
     import torch
     from torch import nn
-    from transformers import AutoModel
 
     class Reg(nn.Module):
         def __init__(self):
             super().__init__()
-            self.enc = backbone if backbone is not None else AutoModel.from_pretrained(name_or_path)
+            self.enc = backbone.float() if backbone is not None else load_backbone_fp32(name_or_path)
             H = self.enc.config.hidden_size
             self.k = 3 if variant == "span" else 1
             self.drop = nn.Dropout(0.1)
@@ -146,14 +176,17 @@ def targets_matrix(df):
 
 
 def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg, seed: int, log=print, backbone=None,
-                device=None):
-    """Train on rows tr_idx, predict rows te_idx.  Returns (pred (len(te),2) in rating units, info dict)."""
+                device=None, loss_cols=(1, 1), max_steps=None):
+    """Train on rows tr_idx, predict rows te_idx.  Returns (pred (len(te),2) in rating units, info dict).
+    loss_cols: which outputs get a loss ((1,0) = NN modifier only, (0,1) = NN head only; PV always uses column 0
+    as its only output, so a head-only model must be run on NN rows only).  max_steps: smoke gate only."""
     import torch
     from torch import nn
-    torch.manual_seed(seed); np.random.seed(seed)
+    seed_all(seed)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = cfg.fp16 and device == "cuda"
     y, ym = targets_matrix(df)
+    ym = ym * np.asarray(loss_cols, float)[None, :]
     task_ids = df["task"].map(TASK_ID).to_numpy()
     # z-score per (task, column) with TRAIN stats only
     mu, sd = {}, {}
@@ -165,7 +198,9 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
     mu_row = np.array([[mu[t, 0], mu[t, 1]] for t in task_ids]); sd_row = np.array([[sd[t, 0], sd[t, 1]] for t in task_ids])
     yz = (y - mu_row) / sd_row
 
+    seed_all(seed)  # heads are initialised right after the backbone load: seed them explicitly
     model = build_model(MODEL_IDS.get(model_name, model_name), variant, cfg, backbone=backbone).to(device)
+    assert_fp32_trainable(model)
     heads = [p for n, p in model.named_parameters() if n.startswith("head") and p.requires_grad]
     body = [p for n, p in model.named_parameters() if not n.startswith("head") and p.requires_grad]
     opt = torch.optim.AdamW([{"params": body, "lr": cfg.lr}, {"params": heads, "lr": cfg.lr_head}], weight_decay=cfg.wd)
@@ -175,10 +210,13 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     pad = tok.pad_token_id
     rng = np.random.RandomState(seed)
-    t0 = time.time()
+    t0 = time.time(); step = 0
     for ep in range(cfg.epochs):
         model.train(); perm = rng.permutation(tr_idx); tot, nb = 0.0, 0
         for s in range(0, len(perm), cfg.batch):
+            if max_steps is not None and step >= max_steps:
+                break
+            step += 1
             b = _collate(enc, perm[s:s + cfg.batch], pad, yz, ym, task_ids)
             b = {k: v.to(device) for k, v in b.items()}
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):

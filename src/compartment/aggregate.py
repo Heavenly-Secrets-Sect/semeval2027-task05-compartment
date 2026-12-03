@@ -23,7 +23,10 @@ def collect(out_dir):
     arms = defaultdict(lambda: defaultdict(dict))
     for p in sorted(Path(out_dir).glob("jobs/*/job.json")):
         j = json.loads(p.read_text())
-        arm = f"{j['model']}__{j['variant']}__{'multi' if j['scope'] == 'multi' else 'perlang'}"
+        if "pooled" not in j:
+            continue
+        kind = "perlang" if j["scope"] in SUBSETS else j["scope"]
+        arm = f"{j['model']}__{j['variant']}__{kind}" + (f"__{j['run']}" if j.get("run") else "")
         for sub, res in j["pooled"].items():
             arms[arm][sub][j["seed"]] = res
     return arms

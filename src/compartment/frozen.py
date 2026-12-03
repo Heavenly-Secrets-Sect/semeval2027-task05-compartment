@@ -45,6 +45,7 @@ def extract(tok, df, enc, model_name_or_path, device=None, batch=64, backbone=No
 
 
 def ridge_predict(Xtr, Ytr, gtr, Xte, seed):
+    Ytr = np.asarray(Ytr, float).reshape(len(Xtr), -1)
     sc = StandardScaler().fit(Xtr)
     A, B = sc.transform(Xtr), sc.transform(Xte)
     best, best_s = ALPHAS[1], -9.0
@@ -52,13 +53,18 @@ def ridge_predict(Xtr, Ytr, gtr, Xte, seed):
     for a in ALPHAS:
         s_ = []
         for _, itr, ite in cv.splits(gtr, 3, seed + 1):
-            P = Ridge(alpha=a).fit(A[itr], Ytr[itr]).predict(A[ite])
+            P = _as2d(Ridge(alpha=a).fit(A[itr], Ytr[itr]).predict(A[ite]), len(ite))
             from .metrics import score
-            s_.append(score(gtr[ite], Ytr[ite, 0], P[:, 0])["target_rho"])
+            s_.append(np.nanmean([score(gtr[ite], Ytr[ite, c], P[:, c])["target_rho"] for c in range(Ytr.shape[1])]))
         v = np.nanmean(s_) if len(s_) else -9
         if v > best_s:
             best, best_s = a, v
-    return Ridge(alpha=best).fit(A, Ytr).predict(B)
+    return _as2d(Ridge(alpha=best).fit(A, Ytr).predict(B), len(Xte))
+
+
+def _as2d(P, n):
+    """C1 bug: with a single output column (PV) Ridge returns 1-D predictions; always return (n, n_out)."""
+    return np.asarray(P, float).reshape(n, -1)
 
 
 def cv_frozen(df, X, seeds=cv.SEEDS, k=cv.K):
