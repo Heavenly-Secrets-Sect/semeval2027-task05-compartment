@@ -20,7 +20,7 @@ Last updated: 2026-12-03. Update this file at the end of every working session. 
 - Light-floor grouped-CV numbers (target-level Spearman, mean±SD over 3 seeds; best non-oracle floor per set: char n-gram ridge on the part strings (Mod/Head or Base/Particle) except DE PV, where the best is `ridge_char_target` at 0.022 and the parts floor is -0.035): EN NN 0.382±0.019, DE NN 0.471±0.009, EN PV 0.324±0.033, DE PV 0.022±0.036 (char n-grams carry no signal for DE PV; note the "ridge on the target" overfits: RMSE not better than constant). Oracle target mean (upper bound for any target-only system): context-level rho 0.78 / 0.85 / 0.70 / 0.80.
 
 ## Next step
-1. USER: decide how the gated training data reaches Kaggle (it is not in the public repo and must not be committed). The stage looks for `COMPARTMENT_DATA`, then `/kaggle/input/*/{lang}-{task}-train.tsv` (attach a private Kaggle dataset to the CI notebook), else the smoke gate fails in minutes with "DATA NOT FOUND". Releasing without this = a wasted failed session.
+1. DONE 2026-12-03: the training TSVs are in the PRIVATE Hugging Face dataset `kietnt0603/semeval2027-task05-compartment-data` (folder `train/`). `run_kaggle.sh` downloads it with the `HF_TOKEN` that the bot injects (manifest `secrets`), into `/kaggle/temp/hfdata` (outside the result zip), and never prints the token. Needs the bot var `CI_PASS_SECRETS=HF_TOKEN` to be DEPLOYED first (commit 8d749d4 in message-talisman, not deployed yet): until then the bot answers 400 to this manifest. Keep the dataset private (licence unverified).
 2. Orchestrator: push and release `c1-night-001` after the independent check (2 sessions).
 3. Read `KILL_VERDICT.txt`; ingest into cycles.md C1 and runs.csv.
 

@@ -10,3 +10,4 @@ budget_hours: 7.5
 est_hours: 5.5         # per session, wall clock on 2 x T4; UNMEASURED (about 6.5 GPU-h of xlmr-base + 2.5 large per session)
 setup: ""
 run: "STAGE=c1_night bash run_kaggle.sh {session}"
+secrets: ["HF_TOKEN"]   # the bot injects it from its own HF_TOKEN secret (CI_PASS_SECRETS); used only to read the private dataset kietnt0603/semeval2027-task05-compartment-data

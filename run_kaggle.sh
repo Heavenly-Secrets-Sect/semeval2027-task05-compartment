@@ -37,6 +37,20 @@ case "$STAGE" in
     mkdir -p "$PACK"
     pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
     pip install -q sentencepiece protobuf || echo "WARN sentencepiece install failed"
+    # The training data is login-gated, so it lives in a PRIVATE Hugging Face dataset and is read with the HF_TOKEN that the bot passes in
+    # (kaggle-run.yml `secrets`). The token is never printed. The files go OUTSIDE $WORK so they can never end up in a result zip.
+    if [ -z "${COMPARTMENT_DATA:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
+      DATA_DIR="${CI_DATA_DIR:-/kaggle/temp/hfdata}"
+      python3 - "$DATA_DIR" <<'PY' || echo "WARN HF data download failed (the smoke gate will say DATA NOT FOUND)"
+import os, sys
+from huggingface_hub import snapshot_download
+p = snapshot_download(repo_id="kietnt0603/semeval2027-task05-compartment-data", repo_type="dataset",
+                      token=os.environ["HF_TOKEN"], local_dir=sys.argv[1])
+print("hf data files:", sorted(os.listdir(os.path.join(p, "train"))))
+PY
+      export COMPARTMENT_DATA="$DATA_DIR/train"
+    fi
+    unset HF_TOKEN   # not needed any more: keep it out of every child process
     export PYTHONPATH="$ROOT/src" TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
     NG=$(nvidia-smi -L | grep -c GPU); [ "$NG" -gt 2 ] && NG=2
     # smoke gate: non-zero exit within minutes if imports, data, tokenization, one real 1-epoch fit or the output format are broken
