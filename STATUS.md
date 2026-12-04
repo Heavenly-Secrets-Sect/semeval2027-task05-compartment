@@ -1,5 +1,5 @@
 # STATUS: semeval2027-task05-compartment
-Last updated: 2026-12-03 (c2-r1 built). Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
+Last updated: 2026-12-04 (c2-r1 ingested). Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
 
 ## Task
 - SemEval-2027 Task 5: ComPartMENT: https://sites.google.com/view/semeval-compartment
@@ -18,15 +18,19 @@ Last updated: 2026-12-03 (c2-r1 built). Update this file at the end of every wor
 ## Current state
 - Phase: Khoi dong -> Lap. C0 done (light floors). C1 (`c1-night-001`, commit cbd1e78) RAN and is ingested 2026-12-03: **CONTINUE for NN and PV**.
 - C1 best arm: xlmr-large span-pooled, multilingual multi-task: target_rho EN NN 0.691±0.011, DE NN 0.701±0.015, EN PV 0.730±0.026, DE PV 0.696±0.039 (avg4 0.705±0.017, 3 seeds) vs floors 0.382/0.471/0.324/0.022. Span > cls (~+0.06), multi > per-language everywhere, large > base (+0.054 avg4). within_rho: PV 0.23-0.37, NN 0.07-0.12. Frozen mdeberta + ridge on NN = 0.699 avg (as good as the best FT arm). Details: cycles.md C1.
-- C1 bugs to fix before c2-r1: (a) every mdeberta fine-tuning job failed (`Attempting to unscale FP16 gradients`: backbone loaded in fp16 under transformers 5.20.2) -> no mdeberta FT numbers; (b) frozen+ridge crashes on PV (1-D Ridge output indexed `P[:, 0]`) -> frozen row is NN only.
+- **C2 (`c2-r1`, commit 4dd28dc) RAN and is ingested 2026-12-04** (all 6 sessions exit 0, no failed unit, 24.3 allocated GPU-h; cycles.md C2). **New best: mdeberta-v3-base span multilingual, avg4 target_rho 0.762±0.006 (3 seeds)**, +0.056 over xlmr-large span multi (now 5 seeds: 0.706±0.012; CI excludes 0 on EN NN, DE NN, EN PV). Rerun of seed 42 is bit-identical to C1 (session noise 0). **H2 (pd_pooled raises PV within_rho) NOT supported** -> fallback story; pd_nopool +0.018 (exploratory). H3 (multi >= per-lang on DE PV) holds on both backbones. QLoRA Qwen-7B 0.599 (dropped; underfit, train loss 2.5-2.9). gbm_ctx 0.545, frozen mdeberta 0.711, xling zero-shot 0.41-0.59, len256 null.
+- C2 issues for the builder: (a) pd_pooled s2024 fold 2 never converged (train_loss ~1.0, fold rho 0.02) and was not flagged (`pd.py:175` collapse rule only checks pred_sd); (b) QLoRA heads underfit (`llm.py:89-90`, no feature normalisation, lr_head 1e-3).
+- (historical) C1 bugs fixed in c2-r1: (a) every mdeberta fine-tuning job failed (`Attempting to unscale FP16 gradients`: backbone loaded in fp16 under transformers 5.20.2) -> no mdeberta FT numbers; (b) frozen+ridge crashes on PV (1-D Ridge output indexed `P[:, 0]`) -> frozen row is NN only.
 - Light-floor grouped-CV numbers (target-level Spearman, mean±SD over 3 seeds; best non-oracle floor per set: char n-gram ridge on the part strings (Mod/Head or Base/Particle) except DE PV, where the best is `ridge_char_target` at 0.022 and the parts floor is -0.035): EN NN 0.382±0.019, DE NN 0.471±0.009, EN PV 0.324±0.033, DE PV 0.022±0.036 (char n-grams carry no signal for DE PV; note the "ridge on the target" overfits: RMSE not better than constant). Oracle target mean (upper bound for any target-only system): context-level rho 0.78 / 0.85 / 0.70 / 0.80.
 
 ## Next step
 1. DONE: C1 ingested (cycles.md C1, runs.csv `C1-*`). Data path via the private HF dataset works on Kaggle.
 2. DONE (2026-12-03, CPU-tested, 41 unit tests): fixes (fp32 fine-tuned backbones + `assert_fp32_trainable`, frozen PV 1-D bug, per-family smoke fits) and the mandatory harness fix (absolute HARD_STOP = start + budget - 1.25 h, measured-prior x 1.3 start rule, atomic partial zip after every unit, `timeout` + TERM trap, setsid background groups, heartbeat).
-3. BUILT, NOT RELEASED: c2-r1 (stage `c2_r1`, 6 sessions, budget_hours 9; cycles.md C2 lists session -> arms and GPU-h; about 26 GPU-h central). Release with `gh release create c2-r1 --target main ...` after the owner's go (CLAUDE.md: no release without asking).
+3. RELEASED and RAN: c2-r1 (stage `c2_r1`, 6 sessions, budget_hours 9; cycles.md C2 lists session -> arms and GPU-h; about 26 GPU-h central). Release with `gh release create c2-r1 --target main ...` after the owner's go (CLAUDE.md: no release without asking).
 4. After the round: fetch the zips, unzip C1 and C2 runs, run `python -I scripts/compare_runs.py --runs <dirs> --ref xlmr-large__span__multi --out results/c2_compare`, decide H2 per cycles.md C2, fill runs.csv / PAPER_PLAN.
-5. User: Codabench metric / format / dates check, and the transductive-use rule (open question 6).
+5. User (still open): Codabench metric / format / dates check, and the transductive-use rule (open question 6).
+6. DONE 2026-12-04: c2-r1 ingested (cycles.md C2 Result, runs.csv `C2-*`, 202 rows).
+7. NEXT: builder fixes C2 issues (a) collapse check + retry, (b) QLoRA head normalisation; then propose c3-r1 (1 session, about 3.5 GPU-h): mdeberta span multi seeds 7/99 + rerun s42, mdeberta pd_nopool 3 seeds, pd_pooled s2024 fold 2 redo, optional fixed QLoRA seed 42. Then final-system retrain on all targets (January).
 
 ## Open questions and unverified items (user to check on Codabench page 17971)
 1. Exact metric definitions: is Spearman over all contexts or per target (or averaged over targets)? What exactly is the "context-variance correlation"? RMSE on raw ratings? Are the NN modifier and head rankings scored separately and averaged? Is there one overall leaderboard score and how are EN/DE/NN/PV combined?
