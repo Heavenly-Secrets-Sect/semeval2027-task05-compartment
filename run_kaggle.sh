@@ -154,9 +154,13 @@ case "$STAGE" in
     # transformers 5.20.2); never -U; exact pins in requirements-c3.txt; anything missing -> fail fast
     env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 1500 pip install -q -r "$ROOT/requirements-c3.txt" 2>&1 | tee "$PACK/pip_install.log"
     case "$SESSION" in 4|5|6)
-      if ! python3 -c "import peft, bitsandbytes" 2>/dev/null; then
-        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 900 pip install -q -r "$ROOT/requirements-c3-llm.txt" 2>&1 | tee -a "$PACK/pip_install.log"
-      fi
+      # install each fallback pin ONLY if that package is missing: never downgrade a working image copy (checker, 2026-12-04)
+      for pkg in peft bitsandbytes; do
+        if ! python3 -c "import $pkg" 2>/dev/null; then
+          pin=$(grep -E "^$pkg==" "$ROOT/requirements-c3-llm.txt")
+          env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 900 pip install -q "$pin" 2>&1 | tee -a "$PACK/pip_install.log"
+        fi
+      done
       python3 -c "import peft, bitsandbytes; print('peft', peft.__version__, 'bitsandbytes', bitsandbytes.__version__)" \
         || { echo "FATAL: peft/bitsandbytes not importable" >&2; exit 6; } ;;
     esac
