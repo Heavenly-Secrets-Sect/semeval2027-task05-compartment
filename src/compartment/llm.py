@@ -15,7 +15,9 @@ import numpy as np
 
 from .encoder import TASK_ID, _collate, seed_all, targets_matrix
 
-LLM_IDS = {"qwen7b": "Qwen/Qwen2.5-7B-Instruct", "qwen05b": "Qwen/Qwen2.5-0.5B-Instruct"}
+LLM_IDS = {"qwen7b": "Qwen/Qwen2.5-7B-Instruct", "qwen05b": "Qwen/Qwen2.5-0.5B-Instruct",
+           "llama8b": "meta-llama/Llama-3.1-8B-Instruct"}   # llama8b is GATED: bot-injected HF_TOKEN, pre-downloaded in setup
+GATED = {"llama8b"}
 
 
 @dataclass
@@ -34,6 +36,14 @@ class LLMCfg:
     clip: float = 1.0
     eval_batch: int = 32
     four_bit: bool = True
+    feat_norm: bool = False    # C3 fix: LayerNorm on the pooled span features before the heads (C2 heads underfit)
+    pad_to: int = 0            # smoke only: pad every batch to this length
+
+
+def fixed_cfg() -> "LLMCfg":
+    """C3 arms qlora_*_ln: C2 underfit fix (cycles.md C2 issue b): LayerNorm features, zero-init heads, lr_head 1e-4,
+    2 epochs.  Everything else as C2."""
+    return LLMCfg(epochs=2, lr_head=1e-4, feat_norm=True)
 
 
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -86,8 +96,12 @@ def load_lora_model(model_id: str, cfg: LLMCfg, device="cuda", backbone=None):
             super().__init__()
             self.lm = pm
             self.drop = nn.Dropout(0.1)
+            self.norm = nn.LayerNorm(3 * H) if cfg.feat_norm else nn.Identity()
             self.head_nn = nn.Linear(3 * H, 2)
             self.head_pv = nn.Linear(3 * H, 1)
+            if cfg.feat_norm:  # z-scored targets: start every head at the train mean (bias 0), small weights
+                for hd in (self.head_nn, self.head_pv):
+                    nn.init.normal_(hd.weight, std=0.02 / np.sqrt(3)); nn.init.zeros_(hd.bias)
 
         def forward(self, input_ids, attention_mask, masks, task):
             h = self.lm(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state.float()
@@ -95,13 +109,13 @@ def load_lora_model(model_id: str, cfg: LLMCfg, device="cuda", backbone=None):
             for j in range(3):
                 w = masks[:, j].float()
                 outs.append((h * w.unsqueeze(-1)).sum(1) / w.sum(1, keepdim=True).clamp(min=1.0))
-            f = self.drop(torch.cat(outs, -1))
+            f = self.drop(self.norm(torch.cat(outs, -1)))
             a = self.head_nn(f)
             b = torch.cat([self.head_pv(f), torch.zeros_like(a[:, :1])], -1)
             return torch.where((task == 0).unsqueeze(-1), a, b)
 
     m = LLMReg()
-    m.head_nn.to(device); m.head_pv.to(device)
+    m.head_nn.to(device); m.head_pv.to(device); m.norm.to(device)
     return m
 
 
@@ -127,8 +141,9 @@ def fit_predict_llm(tok, df, enc, tr_idx, te_idx, model_id, cfg: LLMCfg, seed: i
     if backbone is not None:
         model.to(device)
     load_s = time.time() - t_load
-    lora = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("head")]
-    heads = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("head")]
+    is_head = lambda n: n.startswith(("head", "norm"))  # noqa: E731
+    lora = [p for n, p in model.named_parameters() if p.requires_grad and not is_head(n)]
+    heads = [p for n, p in model.named_parameters() if p.requires_grad and is_head(n)]
     bad = [n for n, p in model.named_parameters() if p.requires_grad and p.dtype != torch.float32]
     assert not bad, f"non-fp32 trainable params: {bad[:3]}"
     opt = torch.optim.AdamW([{"params": lora, "lr": cfg.lr}, {"params": heads, "lr": cfg.lr_head}], weight_decay=0.0)
@@ -139,7 +154,7 @@ def fit_predict_llm(tok, df, enc, tr_idx, te_idx, model_id, cfg: LLMCfg, seed: i
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / wu, max(0.0, (total - s) / max(1, total - wu))))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-    t0 = time.time(); ntok = 0; step = 0; micro = 0
+    t0 = time.time(); ntok = 0; step = 0; micro = 0; final_loss = float("nan")
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     for ep in range(cfg.epochs):
@@ -148,20 +163,24 @@ def fit_predict_llm(tok, df, enc, tr_idx, te_idx, model_id, cfg: LLMCfg, seed: i
         for bi in length_batches(np.asarray(tr_idx), lengths, cfg.micro_batch, rng):
             if max_steps is not None and step >= max_steps:
                 break
-            b = _collate(enc, bi, pad, yz, ym, task_ids)
+            b = _collate(enc, bi, pad, yz, ym, task_ids, cfg.pad_to)
             b = {k: v.to(device) for k, v in b.items()}
             ntok += int(b["attention_mask"].sum())
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
                 out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
             loss = (((out.float() - b["y"]) ** 2) * b["ymask"]).sum() / b["ymask"].sum().clamp(min=1.0)
+            if not np.isfinite(float(loss)):
+                raise FloatingPointError(f"non-finite training loss at step {step}")
             scaler.scale(loss / cfg.accum).backward()
-            micro += 1; tot += float(loss); nb += 1
+            micro += 1; tot += float(loss.detach()); nb += 1
             if micro % cfg.accum == 0:
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], cfg.clip)
                 scaler.step(opt); scaler.update(); sched.step(); opt.zero_grad(set_to_none=True); step += 1
                 if step % 100 == 0:
                     log(f"  [llm] step {step}/{total} loss {tot / nb:.4f} {ntok / (time.time() - t0):.0f} tok/s")
+        if nb:
+            final_loss = tot / nb
         log(f"  [llm] epoch {ep + 1}/{cfg.epochs} train_loss {tot / max(nb, 1):.4f} t={time.time() - t0:.0f}s")
     train_s = time.time() - t0
     model.eval(); preds = np.zeros((len(te_idx), 2))
@@ -175,7 +194,9 @@ def fit_predict_llm(tok, df, enc, tr_idx, te_idx, model_id, cfg: LLMCfg, seed: i
                 out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
             preds[order[s:s + cfg.eval_batch]] = out.float().cpu().numpy()
     preds = preds * sd_row[te_idx] + mu_row[te_idx]
-    info = {"train_s": train_s, "load_s": load_s, "tok_per_s": ntok / max(train_s, 1e-6), "opt_steps": step,
+    if not np.isfinite(preds).all():
+        raise FloatingPointError("non-finite predictions")
+    info = {"final_loss": float(final_loss), "train_s": train_s, "load_s": load_s, "tok_per_s": ntok / max(train_s, 1e-6), "opt_steps": step,
             "peak_gb": (torch.cuda.max_memory_allocated() / 1e9) if device == "cuda" else 0.0,
             "pred_sd": float(preds[:, 0].std()), "collapsed": bool(preds[:, 0].std() < 0.02)}
     del model, opt

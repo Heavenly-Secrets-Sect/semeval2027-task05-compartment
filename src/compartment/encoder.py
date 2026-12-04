@@ -20,13 +20,19 @@ import numpy as np
 from .spans import find_spans, mask_char_spans
 
 MODEL_IDS = {
-    "xlmr-base": "xlm-roberta-base",
-    "xlmr-large": "xlm-roberta-large",
+    "xlmr-base": "FacebookAI/xlm-roberta-base",    # full org/name ids (hardening brief: legacy ids 404 on new hubs)
+    "xlmr-large": "FacebookAI/xlm-roberta-large",
     "mdeberta": "microsoft/mdeberta-v3-base",
     "e5-large": "intfloat/multilingual-e5-large",       # frozen rows only (C2); token states, no "query:" prefix
     "labse": "sentence-transformers/LaBSE",             # frozen rows + classical type-level features (C2)
 }
 TASK_ID = {"nn": 0, "pv": 1}
+N_CD = 9  # compdist features (see Reg.cd_features)
+MODEL_KEYS = ("input_ids", "attention_mask", "masks", "task", "type_ids", "type_att", "type_mask")
+
+
+def model_inputs(b: dict) -> dict:
+    return {k: b[k] for k in MODEL_KEYS if k in b}
 
 
 @dataclass
@@ -42,6 +48,7 @@ class TrainCfg:
     grad_ckpt: bool = False
     freeze_word_emb: bool = True
     clip: float = 1.0
+    pad_to: int = 0          # smoke/r0 only: pad every batch to this length (memory probe at the real max length)
 
 
 def default_cfg(model: str) -> TrainCfg:
@@ -79,7 +86,7 @@ def seed_all(seed: int) -> None:
 
 
 # ---------------------------------------------------------------- encoding (needs only a fast tokenizer)
-def encode_frame(tok, df, variant: str, max_len: int = 128, fallback: str = "first"):
+def encode_frame(tok, df, variant: str, max_len: int = 128, fallback: str = "first", with_types: bool = False):
     """Return dict of lists: input_ids, attention_mask, masks (n,3,L as list of 3 lists), n_fallback.
     fallback: token used when the span is missing/truncated: "first" ([CLS], encoders) or "last" (causal LLMs)."""
     ids, att, masks, nfb = [], [], [], 0
@@ -104,12 +111,34 @@ def encode_frame(tok, df, variant: str, max_len: int = 128, fallback: str = "fir
                 if sum(m[j]) == 0:
                     m[j] = list(m[0])
         ids.append(enc["input_ids"]); att.append(enc["attention_mask"]); masks.append(m)
-    return {"input_ids": ids, "attention_mask": att, "masks": masks, "n_fallback": nfb}
+    out = {"input_ids": ids, "attention_mask": att, "masks": masks, "n_fallback": nfb}
+    if with_types:
+        out["types"] = type_encodings(tok, df)
+    return out
 
 
-def _collate(enc, idx, pad_id, y, ymask, task_ids):
+def type_encodings(tok, df, max_len: int = 16):
+    """C3 compdist: per row, the out-of-context encodings of [target, part1, part2] as (ids, content mask) pairs;
+    content mask = 1 on non-special tokens (mean pooling skips CLS/SEP).  Non-transductive (strings only)."""
+    cache, out = {}, []
+    for r in df.itertuples():
+        row = []
+        for s in (r.target, r.part1, r.part2):
+            s = str(s)
+            if s not in cache:
+                e = tok(s, truncation=True, max_length=max_len, return_special_tokens_mask=True)
+                cm = [0.0 if x else 1.0 for x in e["special_tokens_mask"]]
+                if sum(cm) == 0:
+                    cm = [1.0] * len(cm)
+                cache[s] = (list(e["input_ids"]), cm)
+            row.append(cache[s])
+        out.append(row)
+    return out
+
+
+def _collate(enc, idx, pad_id, y, ymask, task_ids, pad_to: int = 0):
     import torch
-    L = max(len(enc["input_ids"][i]) for i in idx)
+    L = max(max(len(enc["input_ids"][i]) for i in idx), int(pad_to or 0))
     B = len(idx)
     ii = torch.full((B, L), pad_id, dtype=torch.long)
     aa = torch.zeros((B, L), dtype=torch.long)
@@ -119,6 +148,14 @@ def _collate(enc, idx, pad_id, y, ymask, task_ids):
         ii[b, :n] = torch.tensor(enc["input_ids"][i]); aa[b, :n] = 1
         mm[b, :, :n] = torch.tensor(enc["masks"][i])
     out = {"input_ids": ii, "attention_mask": aa, "masks": mm, "task": torch.tensor([task_ids[i] for i in idx])}
+    if "types" in enc:  # (B*3, Lt): rows b*3 + {0: target, 1: part1, 2: part2}
+        seqs = [enc["types"][i][j] for i in idx for j in range(3)]
+        Lt = max(len(q[0]) for q in seqs)
+        ti = torch.full((len(seqs), Lt), pad_id, dtype=torch.long); ta = torch.zeros((len(seqs), Lt), dtype=torch.long)
+        tm = torch.zeros((len(seqs), Lt))
+        for k, (q, cm) in enumerate(seqs):
+            ti[k, :len(q)] = torch.tensor(q); ta[k, :len(q)] = 1; tm[k, :len(q)] = torch.tensor(cm)
+        out.update(type_ids=ti, type_att=ta, type_mask=tm)
     if y is not None:
         out["y"] = torch.tensor(y[idx], dtype=torch.float32)
         out["ymask"] = torch.tensor(ymask[idx], dtype=torch.float32)
@@ -134,10 +171,15 @@ def build_model(name_or_path: str, variant: str, cfg: TrainCfg, backbone=None):
             super().__init__()
             self.enc = backbone.float() if backbone is not None else load_backbone_fp32(name_or_path)
             H = self.enc.config.hidden_size
-            self.k = 3 if variant == "span" else 1
+            self.k = 1 if variant == "cls" else 3
             self.drop = nn.Dropout(0.1)
             self.head_nn = nn.Linear(self.k * H, 2)
             self.head_pv = nn.Linear(self.k * H, 1)
+            self.compdist = variant == "compdist"
+            if self.compdist:  # C3: 9 compositional-distance cosines -> BatchNorm -> small MLP, added to the linear heads
+                self.cd_norm = nn.BatchNorm1d(N_CD)
+                self.head_cd_nn = nn.Sequential(nn.Linear(N_CD, 32), nn.GELU(), nn.Linear(32, 2))
+                self.head_cd_pv = nn.Sequential(nn.Linear(N_CD, 32), nn.GELU(), nn.Linear(32, 1))
 
         def features(self, input_ids, attention_mask, masks):
             h = self.enc(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
@@ -150,10 +192,36 @@ def build_model(name_or_path: str, variant: str, cfg: TrainCfg, backbone=None):
                 outs.append((h * w.unsqueeze(-1)).sum(1) / w.sum(1, keepdim=True).clamp(min=1.0))
             return torch.cat(outs, -1)
 
-        def forward(self, input_ids, attention_mask, masks, task):
-            f = self.drop(self.features(input_ids, attention_mask, masks).float())
+        def type_vectors(self, type_ids, type_att, type_mask):
+            h = self.enc(input_ids=type_ids, attention_mask=type_att).last_hidden_state.float()
+            w = type_mask.float()
+            v = (h * w.unsqueeze(-1)).sum(1) / w.sum(1, keepdim=True).clamp(min=1.0)
+            return v.view(-1, 3, v.shape[-1])     # (B, 3, H): target, part1, part2 out of context
+
+        def cd_features(self, f, tv):
+            H = tv.shape[-1]
+            c = [f[:, :H], f[:, H:2 * H], f[:, 2 * H:]]            # in-context full, part1, part2
+            t = [tv[:, 0], tv[:, 1], tv[:, 2]]                      # out-of-context target, part1, part2
+            cos = torch.nn.functional.cosine_similarity
+            return torch.stack([cos(c[0], c[1], dim=-1), cos(c[0], c[2], dim=-1), cos(c[1], c[2], dim=-1),
+                                cos(t[0], t[1], dim=-1), cos(t[0], t[2], dim=-1), cos(t[1], t[2], dim=-1),
+                                cos(c[0], t[0], dim=-1), cos(c[1], t[1], dim=-1), cos(c[2], t[2], dim=-1)], -1)
+
+        def forward(self, input_ids, attention_mask, masks, task, type_ids=None, type_att=None, type_mask=None):
+            f0 = self.features(input_ids, attention_mask, masks).float()
+            f = self.drop(f0)
             a = self.head_nn(f)
-            b = torch.cat([self.head_pv(f), torch.zeros_like(a[:, :1])], -1)
+            pv = self.head_pv(f)
+            if self.compdist:
+                assert type_ids is not None, "compdist needs type_ids (encode_frame(..., with_types=True))"
+                x = self.cd_features(f0, self.type_vectors(type_ids, type_att, type_mask)).float()
+                if self.training and x.shape[0] < 2:  # BatchNorm cannot train on one row: use running stats
+                    bn = self.cd_norm
+                    cd = torch.nn.functional.batch_norm(x, bn.running_mean, bn.running_var, bn.weight, bn.bias, False)
+                else:
+                    cd = self.cd_norm(x)
+                a = a + self.head_cd_nn(cd); pv = pv + self.head_cd_pv(cd)
+            b = torch.cat([pv, torch.zeros_like(a[:, :1])], -1)
             return torch.where((task == 0).unsqueeze(-1), a, b)
 
     m = Reg()
@@ -210,23 +278,27 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     pad = tok.pad_token_id
     rng = np.random.RandomState(seed)
-    t0 = time.time(); step = 0
+    t0 = time.time(); step = 0; final_loss = float("nan")
     for ep in range(cfg.epochs):
         model.train(); perm = rng.permutation(tr_idx); tot, nb = 0.0, 0
         for s in range(0, len(perm), cfg.batch):
             if max_steps is not None and step >= max_steps:
                 break
             step += 1
-            b = _collate(enc, perm[s:s + cfg.batch], pad, yz, ym, task_ids)
+            b = _collate(enc, perm[s:s + cfg.batch], pad, yz, ym, task_ids, cfg.pad_to)
             b = {k: v.to(device) for k, v in b.items()}
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
-                out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
+                out = model(**model_inputs(b))
             loss = (((out.float() - b["y"]) ** 2) * b["ymask"]).sum() / b["ymask"].sum().clamp(min=1.0)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward(); scaler.unscale_(opt)
             nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
             scaler.step(opt); scaler.update(); sched.step()
+            if not np.isfinite(float(loss)):
+                raise FloatingPointError(f"non-finite training loss at step {step}")
             tot += float(loss); nb += 1
+        if nb:
+            final_loss = tot / nb
         log(f"  epoch {ep + 1}/{cfg.epochs} train_loss {tot / max(nb, 1):.4f} t={time.time() - t0:.0f}s")
     model.eval(); preds = np.zeros((len(te_idx), 2))
     order = np.argsort([len(enc["input_ids"][i]) for i in te_idx])
@@ -236,10 +308,13 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
             b = _collate(enc, ii, pad, None, None, task_ids)
             b = {k: v.to(device) for k, v in b.items()}
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
-                out = model(b["input_ids"], b["attention_mask"], b["masks"], b["task"])
+                out = model(**model_inputs(b))
             preds[order[s:s + 64]] = out.float().cpu().numpy()
     preds = preds * sd_row[te_idx] + mu_row[te_idx]
-    info = {"train_s": time.time() - t0, "pred_sd": float(preds[:, 0].std()), "collapsed": bool(preds[:, 0].std() < 0.02)}
+    if not np.isfinite(preds).all():
+        raise FloatingPointError("non-finite predictions")
+    info = {"train_s": time.time() - t0, "pred_sd": float(preds[:, 0].std()), "collapsed": bool(preds[:, 0].std() < 0.02),
+            "final_loss": float(final_loss), "steps": step}
     del model, opt
     if device == "cuda":
         torch.cuda.empty_cache()

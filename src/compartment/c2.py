@@ -156,11 +156,14 @@ def job_dir(out_dir, job):
 
 
 def try_finalize(job, df, out_dir, log):
-    """Finalize a fold job once all K folds exist (idempotent; a lock dir avoids two workers doing it at once)."""
+    """Finalize a fold job once all K folds exist (idempotent; a lock dir avoids two workers doing it at once).
+    A job restricted to a fold subset (`folds`, C3 fold redo) is never finalized in-session (merged at ingest)."""
     jd = job_dir(out_dir, job)
     if (jd / "job.json").exists():
         return True
-    fps = [jd / f"fold{f}.npz" for f in range(cv.K)]
+    if job.get("folds") is not None:
+        return False
+    fps = [jd / f"fold{f}.npz" for f in range(int(job.get("k", cv.K)))]
     if not all(p.exists() for p in fps):
         return False
     try:
@@ -177,7 +180,8 @@ def try_finalize(job, df, out_dir, log):
                 prior[z["idx"]] = z["prior"]; dev[z["idx"]] = z["dev"]; has_pd = True
         if has_pd:
             np.save(jd / "oof_prior.npy", prior); np.save(jd / "oof_dev.npy", dev)
-        extra = {"kind": job["kind"], "cfg": infos[0].get("cfg"), "run": job.get("run"),
+        extra = {"kind": job["kind"], "cfg": infos[0].get("cfg"), "run": job.get("run"), "arm": job.get("arm"),
+                 "retries": {f: i.get("retry", 0) for f, i in infos.items()},
                  "transductive": job["variant"] == "pd_pooled", "span_fallback": infos[0].get("span_fallback")}
         finalize_job(job, df, None, oof_by_fold, infos, out_dir, extra)
         log(f"job {job['id']} complete")

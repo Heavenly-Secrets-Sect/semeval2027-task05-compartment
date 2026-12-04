@@ -18,7 +18,8 @@ WORK="${CI_WORK_DIR:-/kaggle/temp/work}"
 BUDGET_HOURS="${BUDGET_HOURS:-9}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 HARD_STOP="${HARD_STOP:-$(awk -v t="$SESSION_T0" -v b="$BUDGET_HOURS" 'BEGIN{printf "%d", t + (b - 1.25) * 3600}')}"
-case "$STAGE" in c1_*) PACK="$WORK/c1" ;; c2_*) PACK="$WORK/c2" ;; *) PACK="$WORK/$STAGE" ;; esac
+case "$STAGE" in c1_*) PACK="$WORK/c1" ;; c2_*) PACK="$WORK/c2" ;; c3_*) PACK="$WORK/c3" ;; *) PACK="$WORK/$STAGE" ;; esac
+export HF_HOME="${HF_HOME:-/kaggle/temp/hf}"   # model cache outside $WORK (never zipped)
 SESSION_LOG="$WORK/session.log"
 PGID_FILE="$WORK/bg_pgids"
 export SESSION_T0 BUDGET_HOURS HARD_STOP STAGE SESSION_LOG PACK OUT WORK ROOT
@@ -93,6 +94,17 @@ if [ "${_C_INNER:-0}" = "1" ]; then
         wait_deadline
       fi
       ;;
+    c3_r1)
+      # C3 (tag c3-r1): sessions 1-7, see src/compartment/c3.py and cycles.md C3.  The end-to-end self-smoke of this
+      # session's own families runs first and exits non-zero on any FAIL (set -e).
+      hb "self-smoke start"
+      CUDA_VISIBLE_DEVICES=0 python3 -m compartment.c3 smoke --out "$PACK" --session "$SESSION"
+      hb "self-smoke passed"
+      for ((g=0; g<NG; g++)); do
+        bg "worker $g" env CUDA_VISIBLE_DEVICES=$g python3 -m compartment.c3 work --out "$PACK" --session "$SESSION" --worker "$g"
+      done
+      wait_deadline
+      ;;
     *) echo "unknown STAGE=$STAGE" >&2; exit 3 ;;
   esac
   hb "inner body done"
@@ -135,8 +147,41 @@ trap 'echo "outer: TERM/INT received, zipping"; exit 143' TERM INT
 
 nvidia-smi -L | grep -q GPU || { echo "no GPU" >&2; exit 2; }
 
-# ---- setup (bounded): pip, private data download with the bot-injected HF_TOKEN (outside $WORK), then drop the token
+# ---- setup (bounded): pip, private data download (C1/C2 kept as they ran; C3 below is fail-fast) with the bot-injected HF_TOKEN (outside $WORK), then drop the token
 case "$STAGE" in
+  c3_*)
+    # pinned environment (hardening rule 2): the Kaggle image defaults that ran c2-r1 (torch 2.11.0+cu130,
+    # transformers 5.20.2); never -U; exact pins in requirements-c3.txt; anything missing -> fail fast
+    env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 1500 pip install -q -r "$ROOT/requirements-c3.txt" 2>&1 | tee "$PACK/pip_install.log"
+    case "$SESSION" in 4|5|6)
+      if ! python3 -c "import peft, bitsandbytes" 2>/dev/null; then
+        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 900 pip install -q -r "$ROOT/requirements-c3-llm.txt" 2>&1 | tee -a "$PACK/pip_install.log"
+      fi
+      python3 -c "import peft, bitsandbytes; print('peft', peft.__version__, 'bitsandbytes', bitsandbytes.__version__)" \
+        || { echo "FATAL: peft/bitsandbytes not importable" >&2; exit 6; } ;;
+    esac
+    pip freeze > "$PACK/pip_freeze.txt" 2>/dev/null || true
+    python3 -m compartment.envcheck | tee "$PACK/env.txt"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "FATAL: environment check failed" >&2; exit 6; }
+    [ -n "${HF_TOKEN:-}" ] || [ -n "${COMPARTMENT_DATA:-}" ] || { echo "FATAL: no HF_TOKEN (manifest secrets) and no COMPARTMENT_DATA" >&2; exit 6; }
+    if [ -z "${COMPARTMENT_DATA:-}" ]; then
+      DATA_DIR="${CI_DATA_DIR:-/kaggle/temp/hfdata}"
+      timeout 900 python3 - "$DATA_DIR" <<'PY' || { echo "FATAL: HF data download failed" >&2; exit 6; }
+import os, sys
+from huggingface_hub import snapshot_download
+p = snapshot_download(repo_id="kietnt0603/semeval2027-task05-compartment-data", repo_type="dataset",
+                      token=os.environ["HF_TOKEN"], local_dir=sys.argv[1])
+print("hf data files:", sorted(os.listdir(os.path.join(p, "train"))))
+PY
+      export COMPARTMENT_DATA="$DATA_DIR/train"
+    fi
+    # prefetch EVERY model this session uses (gated Llama with the bot token), then go offline: no later step needs
+    # the token or the network for models (a failed download stops the session here, before any training)
+    MODELS="$(python3 -m compartment.c3 models --session "$SESSION")"
+    hb "prefetch: $MODELS"
+    timeout 2400 python3 -m compartment.prefetch $MODELS || { echo "FATAL: model prefetch failed (gated access?)" >&2; exit 7; }
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    ;;
   c1_*|c2_*)
     env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN timeout 1500 pip install -q -r "$ROOT/requirements.txt" || echo "WARN pip requirements failed"
     if [ "$STAGE" = "c2_r1" ] || [ "$STAGE" = "c2_smoke" ]; then
@@ -159,7 +204,7 @@ PY
     fi
     ;;
 esac
-unset HF_TOKEN HUGGING_FACE_HUB_TOKEN || true   # never needed again: no gated model in this repo's stages
+unset HF_TOKEN HUGGING_FACE_HUB_TOKEN || true   # never needed again: data and (C3) every model incl. gated ones are fetched above
 rm -rf "$PACK/claims"   # a rerun in the same dir must not skip units that a cut-short run had claimed
 hb "setup done"
 
@@ -172,6 +217,18 @@ rc=$?
 set -e
 [ "$rc" -eq 124 ] && echo "TIMEOUT: the main work reached HARD_STOP + 30 min and was terminated (partial results are zipped)"
 kill_bg
+if [ "$STAGE" = "c3_r1" ] && [ "$rc" -eq 0 ]; then
+  # report + completeness: a missing/failed job (FAILED, FAILED_TRAINING, deadline skip) makes the session exit 5
+  timeout 1200 python3 -m compartment.c3 report --out "$PACK" --session "$SESSION" || { echo "REPORT FAILED or no job completed"; rc=5; }
+  cat "$PACK/REPORT.md" 2>/dev/null || true
+  python3 - "$PACK/report.json" <<'PY' || rc=5
+import json, sys
+st = json.load(open(sys.argv[1]))["status"]
+bad = st["missing_jobs"] or st["failed_units"] or st["failed_training"]
+print("COMPLETENESS:", "OK" if not bad else f"INCOMPLETE missing={st['missing_jobs']} failed={st['failed_units']} failed_training={st['failed_training']}")
+sys.exit(1 if bad else 0)
+PY
+fi
 if [ "$STAGE" = "c2_r1" ] || [ "$STAGE" = "c2_smoke" ]; then
   # report: tables per arm and set (all metrics, mean±SD over seeds) + in-session paired bootstrap; bounded
   timeout 1200 python3 -m compartment.c2 report --out "$PACK" --session "$SESSION" || echo "WARN report failed"

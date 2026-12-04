@@ -1,20 +1,23 @@
 # Run manifest for the message-talisman Kaggle bot (see message-talisman/docs/kaggle-ci).
-# Round C2 / tag c2-r1 (BUILT 2026-12-03, NOT released): stage c2_r1, 6 sessions, each = one named group of arms
-# (src/compartment/c2.py job_list; cycles.md C2).  Every session runs its own smoke gate first (one real fit per backbone/arm
-# family, fails within minutes).  Smoke-only round (r0) if wanted: run "STAGE=c2_smoke BUDGET_HOURS=2 bash run_kaggle.sh {session}".
-#   s1 fixes + frozen ridge x4 (xlmr-base, mdeberta, e5-large, LaBSE; PV fixed) + mdeberta span multi/per-lang x3 seeds  ~2.5 h wall
-#   s2 PD head on xlmr-large multi: pd_pooled (TRANSDUCTIVE), pd_nopool x3 seeds                                          ~3 h
-#   s3 nn_sep vs nn_joint (EN+DE NN), pv_bimulti (EN+DE PV), xlmr-large x3 seeds                                           ~3 h
-#   s4 xling_en2de, xling_de2en, xlmr-large x3 seeds                                                                        ~0.8 h
-#   s5 qlora_qwen7b multi x3 seeds (GPU) + gbm_lex/gbm_ctx LightGBM x5 seeds (CPU)                              ~3.7 h (worst 6.2)
-#   s6 xlmr-large span multi seeds 7, 99 + rerun of seed 42 + span_len256 x3 seeds                                          ~2.8 h
-# Harness: HARD_STOP = start + (budget_hours - 1.25) h = 7.75 h; nothing starts past it; rolling *_partial.zip after every unit.
+# Round C3 / tag c3-r1 (BUILT 2026-12-04, NOT released): stage c3_r1, 7 sessions (src/compartment/c3.py job_list;
+# cycles.md C3).  No separate r0 (orchestrator 2026-12-04): EVERY session starts with an end-to-end self-smoke of its own
+# families (load -> 2 train steps in train mode, real micro-batch, padded to the real max_len -> predict -> score with
+# the real scorer -> partial zip read back) and exits non-zero within minutes on any FAIL.
+#   s1 mdeberta span multi s7/s99 + rerun s42; mdeberta per-language s7/s99; pd_pooled xlmr-large s2024 fold-2 redo  ~1.7 h
+#   s2 mdeberta pd_nopool x3; mdeb_compdist x3 (42/123/2024)                                                          ~2.0 h
+#   s3 xlmr-large per-language s7/s99; xlmr-base span multi + per-language s7/s99                                     ~2.2 h
+#   s4 qlora_qwen7b_ln s42, s123 (fixed head: LayerNorm, lr_head 1e-4, 2 epochs; exploratory)                        ~4.1 h
+#   s5 qlora_qwen7b_ln s2024 + qlora_llama8b_ln s42 (Llama-3.1-8B-Instruct, GATED: HF_TOKEN)                          ~4.3 h
+#   s6 qlora_llama8b_ln s123, s2024                                                                                   ~4.5 h
+#   s7 mdeb_compdist + mdeberta pd_nopool s7/s99                                                                      ~1.5 h
+# Harness: budget_hours 11.5 (Kaggle limit 12 h) -> HARD_STOP = start + 10.25 h; nothing starts past it; rolling
+# *_partial.zip after every unit; a session with a missing/failed job exits 5 (its zip is still written).
 notebook: compartment-ci        # dedicated CI slug; never reuse a hand-run notebook
-sessions: 6
+sessions: 7
 accelerator: gpu       # 2 x Tesla T4
-internet: true         # needed to clone the repo, pip and download models/datasets
-budget_hours: 9        # bot hard limit = 9.5 h; BUDGET_HOURS below must equal this value
-est_hours: 4           # per session wall, central; longest = s5 (3.7 h central, 6.2 h if the 7B runs at the pessimistic prior)
+internet: true         # needed to clone the repo, pip and download models/datasets (offline after the prefetch)
+budget_hours: 11.5     # bot hard limit = 12 h; BUDGET_HOURS below must equal this value
+est_hours: 4.5         # per session wall, central; longest = s6 (about 4.5 h)
 setup: ""
-run: "STAGE=c2_r1 BUDGET_HOURS=9 bash run_kaggle.sh {session}"
-secrets: ["HF_TOKEN"]   # the bot injects it from its own HF_TOKEN secret (CI_PASS_SECRETS); used only to read the private dataset kietnt0603/semeval2027-task05-compartment-data, then unset
+run: "STAGE=c3_r1 BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
+secrets: ["HF_TOKEN"]   # bot-injected: private dataset kietnt0603/semeval2027-task05-compartment-data + gated Llama-3.1-8B prefetch; unset before any training

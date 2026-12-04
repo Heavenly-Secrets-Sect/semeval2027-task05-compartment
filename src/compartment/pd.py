@@ -123,7 +123,7 @@ def fit_predict_pd(tok, df, enc, tr_idx, te_idx, model_name, mode, cfg: TrainCfg
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / wu, max(0.0, (total - s) / max(1, total - wu))))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     pad = tok.pad_token_id
-    t0 = time.time(); step = 0
+    t0 = time.time(); step = 0; final_loss = float("nan")
     for ep in range(cfg.epochs):
         model.train(); tot, nb = 0.0, 0
         for bt in target_batches(groups, cfg.batch, rng):
@@ -132,7 +132,7 @@ def fit_predict_pd(tok, df, enc, tr_idx, te_idx, model_name, mode, cfg: TrainCfg
             step += 1
             idx = np.concatenate(bt)
             gid = torch.tensor(np.concatenate([[k] * len(r) for k, r in enumerate(bt)]), device=device)
-            b = _collate(enc, idx, pad, yz, ym, task_ids)
+            b = _collate(enc, idx, pad, yz, ym, task_ids, cfg.pad_to)
             b = {k: v.to(device) for k, v in b.items()}
             yb = torch.tensor(ybar[idx], dtype=torch.float32, device=device)
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
@@ -148,7 +148,11 @@ def fit_predict_pd(tok, df, enc, tr_idx, te_idx, model_name, mode, cfg: TrainCfg
             scaler.scale(loss).backward(); scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
             scaler.step(opt); scaler.update(); sched.step()
+            if not np.isfinite(float(loss)):
+                raise FloatingPointError(f"non-finite training loss at step {step}")
             tot += float(loss); nb += 1
+        if nb:
+            final_loss = tot / nb
         log(f"  [{mode}] epoch {ep + 1}/{cfg.epochs} train_loss {tot / max(nb, 1):.4f} t={time.time() - t0:.0f}s")
     # prediction: features for all test rows, then (pd_pooled) pool over ALL test contexts of each target
     model.eval()
@@ -172,8 +176,10 @@ def fit_predict_pd(tok, df, enc, tr_idx, te_idx, model_name, mode, cfg: TrainCfg
     prior = prior.float().cpu().numpy() * sd_row[te_idx] + mu_row[te_idx]
     dev = dev.float().cpu().numpy() * sd_row[te_idx]
     pred = prior + dev
+    if not np.isfinite(pred).all():
+        raise FloatingPointError("non-finite predictions")
     info = {"train_s": time.time() - t0, "pred_sd": float(pred[:, 0].std()), "collapsed": bool(pred[:, 0].std() < 0.02),
-            "dev_sd": float(dev[:, 0].std()), "mode": mode, "transductive": mode == "pd_pooled"}
+            "dev_sd": float(dev[:, 0].std()), "final_loss": float(final_loss), "steps": step, "mode": mode, "transductive": mode == "pd_pooled"}
     del model, opt
     if device == "cuda":
         torch.cuda.empty_cache()

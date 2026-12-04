@@ -1,5 +1,5 @@
 # STATUS: semeval2027-task05-compartment
-Last updated: 2026-12-04 (c2-r1 ingested). Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
+Last updated: 2026-12-04 (c2-r1 ingested; c3-r1 built). Update this file at the end of every working session. Research details: RESEARCH.md. Items marked **[unverified]** were not confirmed from the task page or the data files.
 
 ## Task
 - SemEval-2027 Task 5: ComPartMENT: https://sites.google.com/view/semeval-compartment
@@ -30,7 +30,9 @@ Last updated: 2026-12-04 (c2-r1 ingested). Update this file at the end of every 
 4. After the round: fetch the zips, unzip C1 and C2 runs, run `python -I scripts/compare_runs.py --runs <dirs> --ref xlmr-large__span__multi --out results/c2_compare`, decide H2 per cycles.md C2, fill runs.csv / PAPER_PLAN.
 5. User (still open): Codabench metric / format / dates check, and the transductive-use rule (open question 6).
 6. DONE 2026-12-04: c2-r1 ingested (cycles.md C2 Result, runs.csv `C2-*`, 202 rows).
-7. NEXT: builder fixes C2 issues (a) collapse check + retry, (b) QLoRA head normalisation; then propose c3-r1 (1 session, about 3.5 GPU-h): mdeberta span multi seeds 7/99 + rerun s42, mdeberta pd_nopool 3 seeds, pd_pooled s2024 fold 2 redo, optional fixed QLoRA seed 42. Then final-system retrain on all targets (January).
+7. (superseded by 8) builder fixes C2 issues (a) collapse check + retry, (b) QLoRA head normalisation; then propose c3-r1 (1 session, about 3.5 GPU-h): mdeberta span multi seeds 7/99 + rerun s42, mdeberta pd_nopool 3 seeds, pd_pooled s2024 fold 2 redo, optional fixed QLoRA seed 42. Then final-system retrain on all targets (January).
+
+8. BUILT 2026-12-04 (not released): c3-r1, stage `c3_r1`, 7 sessions, budget_hours 11.5 (HARD_STOP 10.25 h), about 33 GPU-h unit sum / 41 allocated (cycles.md C3: session -> arms). Fixes: collapse check + retry + FAILED_TRAINING (`sanity.py`), QLoRA head (LayerNorm, lr_head 1e-4, 2 epochs), full model ids, prefetch + offline, pinned env, per-session end-to-end self-smoke (no separate r0). Ingest: unzip, `scripts/merge_fold_redo.py` (pd_pooled s2024), `scripts/ensemble_oof.py` (C1+C2+C3 dirs), then `scripts/compare_runs.py --ref mdeberta__ft_mdeb_span__multi`.
 
 ## Open questions and unverified items (user to check on Codabench page 17971)
 1. Exact metric definitions: is Spearman over all contexts or per target (or averaged over targets)? What exactly is the "context-variance correlation"? RMSE on raw ratings? Are the NN modifier and head rankings scored separately and averaged? Is there one overall leaderboard score and how are EN/DE/NN/PV combined?

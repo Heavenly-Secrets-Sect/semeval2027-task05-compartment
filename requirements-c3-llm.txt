@@ -1,0 +1,5 @@
+# Installed by run_kaggle.sh ONLY if peft/bitsandbytes are not importable from the image (sessions 4-6).
+# The versions that ran c2-r1 s5 were not logged (pip -q); these pins are the fallback, and the self-smoke runs the
+# QLoRA path in train mode before any real work.  The actual versions are written to env.txt / pip_freeze.txt.
+peft==0.17.1
+bitsandbytes==0.48.1

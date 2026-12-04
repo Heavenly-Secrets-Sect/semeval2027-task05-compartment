@@ -1,0 +1,6 @@
+# C3 (c3-r1) pinned environment: the Kaggle image versions that ran c2-r1 (torch 2.11.0+cu130 preinstalled,
+# transformers 5.20.2 preinstalled; nothing was upgraded).  Exact pins only, never -U.  compartment.envcheck fails the
+# session if torch/transformers differ.
+transformers==5.20.2
+sentencepiece
+protobuf
