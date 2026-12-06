@@ -126,6 +126,14 @@ def test_ensemble_build_and_merge(tmp_path, monkeypatch):
     oof = np.load(dest / "oof.npy")
     assert np.allclose(oof[te], 2.0) and np.allclose(np.delete(oof, te, 0)[:, 0], 1.0)
     assert json.loads((dest / "job.json").read_text())["merged_from"]["replaced"] == ["fold2"]
+    # C3 ingest issue: rows.csv written (as stage.finalize_job) and the merged job joins its arm (no run tag)
+    rows = pd.read_csv(dest / "rows.csv", dtype={"context_id": str})
+    assert list(rows.columns) == ["lang", "task", "context_id", "target"] and len(rows) == len(multi)
+    jm = json.loads((dest / "job.json").read_text())
+    assert jm.get("run") is None and C.arm_key(jm) == "m__pd_pooled__multi"
+    mr = C.load_runs([tmp_path / "merged"], gold)
+    assert set(mr) >= {"m__pd_pooled__multi"} and 2024 in mr["m__pd_pooled__multi"]["de-pv"]
+    assert not any("merged" in k for k in mr)
 
 
 def test_prefetch_patterns_and_envcheck():
