@@ -44,13 +44,13 @@ def extract(tok, df, enc, model_name_or_path, device=None, batch=64, backbone=No
     return feats
 
 
-def ridge_predict(Xtr, Ytr, gtr, Xte, seed):
+def ridge_predict(Xtr, Ytr, gtr, Xte, seed, alphas=ALPHAS):
     Ytr = np.asarray(Ytr, float).reshape(len(Xtr), -1)
     sc = StandardScaler().fit(Xtr)
     A, B = sc.transform(Xtr), sc.transform(Xte)
-    best, best_s = ALPHAS[1], -9.0
+    best, best_s = alphas[min(1, len(alphas) - 1)], -9.0
     gtr = np.asarray(gtr)
-    for a in ALPHAS:
+    for a in alphas:
         s_ = []
         for _, itr, ite in cv.splits(gtr, 3, seed + 1):
             P = _as2d(Ridge(alpha=a).fit(A[itr], Ytr[itr]).predict(A[ite]), len(ite))
@@ -67,7 +67,7 @@ def _as2d(P, n):
     return np.asarray(P, float).reshape(n, -1)
 
 
-def cv_frozen(df, X, seeds=cv.SEEDS, k=cv.K):
+def cv_frozen(df, X, seeds=cv.SEEDS, k=cv.K, alphas=ALPHAS):
     yc = ["y1", "y2"] if df["task"].iloc[0] == "nn" else ["y1"]
     Y = df[yc].to_numpy(float)
     g = df["target"].to_numpy()
@@ -75,7 +75,7 @@ def cv_frozen(df, X, seeds=cv.SEEDS, k=cv.K):
     for s in seeds:
         oof = np.zeros_like(Y); folds = []
         for i, itr, ite in cv.splits(g, k, s):
-            oof[ite] = ridge_predict(X[itr], Y[itr], g[itr], X[ite], s)
+            oof[ite] = ridge_predict(X[itr], Y[itr], g[itr], X[ite], s, alphas)
             folds.append({"fold": i, **{f"{o}_{m}": v for o, d in score_frame(df.iloc[ite], oof[ite]).items() for m, v in d.items()}})
         out.append((s, oof, folds))
     return out

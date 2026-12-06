@@ -1,0 +1,7 @@
+# C4 per-session extras (installed by run_kaggle.sh only for the session that needs them; exact pins).
+# s2 (gbm arms): lightgbm is in the image (c3-r1 pip_freeze 4.6.0); wordfreq is not: c2-r1 s5 installed it unpinned
+# on 2026-12-03, which resolved to 3.1.1 (latest release on PyPI, checked 2026-12-06).
+lightgbm==4.6.0
+wordfreq==3.1.1
+# s6 (frozen 4-bit LLMs): bitsandbytes is not in the image; c3-r1 s4-s6 installed and ran 0.48.1.
+bitsandbytes==0.48.1

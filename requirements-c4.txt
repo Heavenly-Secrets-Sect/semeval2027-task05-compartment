@@ -1,0 +1,12 @@
+# C4 (c4-r1) pinned environment = exactly what c3-r1 ran (pip_freeze.txt / env.txt of all 7 c3-r1 sessions, 2026-12-04):
+# Kaggle image torch 2.11.0+cu130 (never reinstalled; compartment.envcheck --stage c4 fails the session if it differs).
+# Exact pins only, never -U; a no-op on the same image.  numpy 2.1.3 / pandas 2.3.3 / scipy 1.16.3 are image packages
+# (not reinstalled: binary compatibility with torch); envcheck checks them too.
+transformers==5.20.2
+tokenizers==0.23.3
+huggingface_hub==1.33.0
+safetensors==0.8.0
+sentencepiece==0.2.2
+protobuf==7.36.2
+accelerate==1.15.0
+scikit-learn==1.6.1

@@ -1,23 +1,24 @@
 # Run manifest for the message-talisman Kaggle bot (see message-talisman/docs/kaggle-ci).
-# Round C3 / tag c3-r1 (BUILT 2026-12-04, NOT released): stage c3_r1, 7 sessions (src/compartment/c3.py job_list;
-# cycles.md C3).  No separate r0 (orchestrator 2026-12-04): EVERY session starts with an end-to-end self-smoke of its own
-# families (load -> 2 train steps in train mode, real micro-batch, padded to the real max_len -> predict -> score with
-# the real scorer -> partial zip read back) and exits non-zero within minutes on any FAIL.
-#   s1 mdeberta span multi s7/s99 + rerun s42; mdeberta per-language s7/s99; pd_pooled xlmr-large s2024 fold-2 redo  ~1.7 h
-#   s2 mdeberta pd_nopool x3; mdeb_compdist x3 (42/123/2024)                                                          ~2.0 h
-#   s3 xlmr-large per-language s7/s99; xlmr-base span multi + per-language s7/s99                                     ~2.2 h
-#   s4 qlora_qwen7b_ln s42, s123 (fixed head: LayerNorm, lr_head 1e-4, 2 epochs; exploratory)                        ~4.1 h
-#   s5 qlora_qwen7b_ln s2024 + qlora_llama8b_ln s42 (Llama-3.1-8B-Instruct, GATED: HF_TOKEN)                          ~4.3 h
-#   s6 qlora_llama8b_ln s123, s2024                                                                                   ~4.5 h
-#   s7 mdeb_compdist + mdeberta pd_nopool s7/s99                                                                      ~1.5 h
+# Round C4 / tag c4-r1 (BUILT 2026-12-06, NOT released): stage c4_r1, 6 sessions (src/compartment/c4.py job_list;
+# cycles.md C4).  Pre-registered in PROTOCOL.md before any C4 result: H4 (ens_mdeb_xlmrl vs mdeberta on 8 seeds) and
+# H5 (context vs target-string-only on PV).  No separate r0: EVERY session starts with an end-to-end self-smoke of its
+# own families (real model load -> 2 train steps in train mode at the real micro-batch, padded to the real max_len ->
+# predict -> real scorer -> partial zip read back) and exits non-zero within minutes on any FAIL.
+#   s1 mdeberta span multi s314/555/1234 (H4) + per-language s314/555/1234 (H3, 8 seeds) + mdeberta pd_pooled x5   ~3.4 h
+#   s2 xlmr-large span multi s314/555/1234 (H4) + gbm_lex/gbm_ctx s314/555/1234 on the CPU                        ~2.1 h
+#   s3 mdeberta nn_sep, nn_joint, pv_bimulti, xling_en2de, xling_de2en, 5 seeds each (Table 3)                   ~3.6 h
+#   s4 mdeb_span_noctx 8 seeds (H5) + mdeberta cls 5 seeds                                                     ~3.0 h
+#   s5 fine-tuned span multi: multilingual-e5-large, LaBSE, 3 seeds each                                        ~2.6 h
+#   s6 frozen Qwen2.5-7B + Llama-3.1-8B (4-bit, GATED Llama: HF_TOKEN) + ridge; xlmr-large cls 3 seeds          ~3.1 h
+# (planned wall = setup/smoke 0.6 h + prior unit sum / 2 GPUs; priors are the C2/C3 maxima or conservative guesses)
 # Harness: budget_hours 11.5 (Kaggle limit 12 h) -> HARD_STOP = start + 10.25 h; nothing starts past it; rolling
 # *_partial.zip after every unit; a session with a missing/failed job exits 5 (its zip is still written).
 notebook: compartment-ci        # dedicated CI slug; never reuse a hand-run notebook
-sessions: 7
+sessions: 6
 accelerator: gpu       # 2 x Tesla T4
 internet: true         # needed to clone the repo, pip and download models/datasets (offline after the prefetch)
 budget_hours: 11.5     # bot hard limit = 12 h; BUDGET_HOURS below must equal this value
-est_hours: 4.5         # per session wall, central; longest = s6 (about 4.5 h)
+est_hours: 3.6         # per session wall, central; longest = s3 (about 3.6 h)
 setup: ""
-run: "STAGE=c3_r1 BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
+run: "STAGE=c4_r1 BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
 secrets: ["HF_TOKEN"]   # bot-injected: private dataset kietnt0603/semeval2027-task05-compartment-data + gated Llama-3.1-8B prefetch; unset before any training

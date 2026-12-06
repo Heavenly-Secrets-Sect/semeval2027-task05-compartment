@@ -56,21 +56,24 @@ def ensemble_set(df, Ps, seed, k=cv.K, step=STEP):
     return out, W
 
 
-def load_job_oof(job_dir: Path, gold: pd.DataFrame):
-    rows = pd.read_csv(job_dir / "rows.csv", dtype={"context_id": str})
-    P = np.load(job_dir / "oof.npy")
+def load_job_oof(job_dir, gold: pd.DataFrame):
+    """job_dir: one job dir, or (c4) a list of per-language job dirs of one seed (e.g. gbm_ctx en-nn/de-nn/en-pv/de-pv),
+    concatenated into one member aligned on (lang, task, context_id)."""
+    dirs = [Path(d) for d in job_dir] if isinstance(job_dir, (list, tuple)) else [Path(job_dir)]
+    rows = pd.concat([pd.read_csv(d / "rows.csv", dtype={"context_id": str}) for d in dirs], ignore_index=True)
+    P = np.concatenate([np.load(d / "oof.npy") for d in dirs], 0)
     return rows.assign(_i=np.arange(len(rows))), P
 
 
 def build(arms: dict, gold: pd.DataFrame, out_dir, name: str, seeds, log=print, step=STEP):
-    """arms: {arm_label: {seed: job_dir}} (multi-scope jobs).  Writes ens__<name>__multi__s<seed> and ..._avg jobs."""
+    """arms: {arm_label: {seed: job_dir | [per-language job dirs]}}; the FIRST arm must cover all four sets.  Writes ens__<name>__multi__s<seed> and ..._avg jobs."""
     from .stage import finalize_job
     gold = gold.assign(context_id=gold["context_id"].astype(str))
     written = []
     for seed in seeds:
         if not all(seed in a for a in arms.values()):
             log(f"ensemble {name} s{seed}: missing arm(s), skipped"); continue
-        loaded = [load_job_oof(Path(a[seed]), gold) for a in arms.values()]
+        loaded = [load_job_oof(a[seed], gold) for a in arms.values()]
         base = gold.merge(loaded[0][0][KEY + ["_i"]], on=KEY, how="inner")
         Ps = []
         for rows, P in loaded:

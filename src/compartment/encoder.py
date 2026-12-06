@@ -23,8 +23,8 @@ MODEL_IDS = {
     "xlmr-base": "FacebookAI/xlm-roberta-base",    # full org/name ids (hardening brief: legacy ids 404 on new hubs)
     "xlmr-large": "FacebookAI/xlm-roberta-large",
     "mdeberta": "microsoft/mdeberta-v3-base",
-    "e5-large": "intfloat/multilingual-e5-large",       # frozen rows only (C2); token states, no "query:" prefix
-    "labse": "sentence-transformers/LaBSE",             # frozen rows + classical type-level features (C2)
+    "e5-large": "intfloat/multilingual-e5-large",       # frozen rows (C2), fine-tuned span row (c4 s5); no "query:" prefix
+    "labse": "sentence-transformers/LaBSE",             # frozen rows + classical features (C2), fine-tuned span row (c4 s5)
 }
 TASK_ID = {"nn": 0, "pv": 1}
 N_CD = 9  # compdist features (see Reg.cd_features)
@@ -51,8 +51,11 @@ class TrainCfg:
     pad_to: int = 0          # smoke/r0 only: pad every batch to this length (memory probe at the real max length)
 
 
+LARGE = ("xlmr-large", "e5-large")   # c4: fine-tuned e5-large (XLM-R-large architecture) uses the xlmr-large recipe
+
+
 def default_cfg(model: str) -> TrainCfg:
-    if model == "xlmr-large":
+    if model in LARGE:
         return TrainCfg(epochs=3, lr=1e-5, grad_ckpt=True)
     return TrainCfg()
 
