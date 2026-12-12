@@ -24,6 +24,7 @@ EST_FACTOR = 1.3         # a unit starts only if prior * 1.3 fits before HARD_ST
 MAX_FILE_MB = 25         # never zip a big file (features, weights); results are small
 EXCLUDE_DIRS = ("claims", "cache", "hf", "__pycache__")
 EXCLUDE_SUFFIX = (".tmp", ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".tsv")
+KEEP_SUFFIX = ("-pred.tsv",)   # official prediction files (ContextID + numbers, no task text) are results
 
 
 def hard_stop(t0: float | None = None, budget_h: float | None = None) -> float:
@@ -95,7 +96,9 @@ def _keep(path: Path, root: Path) -> bool:
     rel = path.relative_to(root)
     if any(part in EXCLUDE_DIRS for part in rel.parts[:-1]):
         return False
-    if path.name.endswith(EXCLUDE_SUFFIX) or path.name.startswith(".") or ".tmp" in path.name:
+    if path.name.endswith(EXCLUDE_SUFFIX) and not path.name.endswith(KEEP_SUFFIX):
+        return False
+    if path.name.startswith(".") or ".tmp" in path.name:
         return False
     try:
         return path.stat().st_size <= MAX_FILE_MB * 1024 * 1024

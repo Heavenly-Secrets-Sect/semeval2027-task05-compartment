@@ -21,6 +21,10 @@ REPORT = ("numpy", "pandas", "scipy", "sklearn", "huggingface_hub", "tokenizers"
 def expected(stage: str = "c3", session: int = 0) -> dict:
     if stage == "c4":
         return {**EXPECTED_C4, **EXTRA_C4.get(session, {})}
+    if stage == "ff":        # ff_r1 (GPU): exactly the c4-r1 pins (c4-r1 s2/s4/s5 ran on them, 2026-12-06)
+        return dict(EXPECTED_C4)
+    if stage == "fftest":    # ff_test (CPU image): pip-installed pins are hard; torch comes with the image -> soft
+        return {k: v for k, v in EXPECTED_C4.items() if k != "torch"}
     return dict(EXPECTED)
 
 
@@ -57,8 +61,9 @@ def main():
     for k, x in v.items():
         print(f"{k}=={x}")
     bad = mismatches(v, exp)
-    if a.stage == "c4":
-        soft = mismatches(versions(SOFT_C4), SOFT_C4)
+    if a.stage in ("c4", "ff", "fftest"):
+        soft_exp = {**SOFT_C4, **({"torch": EXPECTED_C4["torch"]} if a.stage == "fftest" else {})}
+        soft = mismatches(versions(soft_exp), soft_exp)
         if soft:
             print("ENV WARNING (image binary packages differ from c3-r1): " + "; ".join(soft))
     if bad:

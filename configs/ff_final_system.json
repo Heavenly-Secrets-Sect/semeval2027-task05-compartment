@@ -1,0 +1,13 @@
+{
+  "_doc": "Final-system switch (PROTOCOL.md 2026-12-12). Decided ONCE at the c4-r1 ingest by scripts/ff_weights.py (--h4 supported|not_supported --write), committed, then read by the ff_test stage. pending = no test submission possible (trial writes both candidates). weights = [w_mdeberta, w_xlmr-large] per set, chosen on the all-target CV OOF of the 8 seeds (simplex grid 0.05, objective target_rho).",
+  "system": "pending",
+  "h4": "pending",
+  "decided": null,
+  "weights": null,
+  "weights_source": null,
+  "members": {"ens_mdeb_xlmrl": ["mdeberta", "xlmr-large"], "mdeberta": ["mdeberta"]},
+  "seeds": [42, 123, 2024, 7, 99, 314, 555, 1234],
+  "min_seeds": 5,
+  "clip": [0.0, 5.0],
+  "hf_repo": "kietnt0603/semeval2027-task05-finalfit"
+}

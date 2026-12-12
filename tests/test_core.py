@@ -35,7 +35,8 @@ def test_loader_and_validator(tmp_path):
 def test_write_pred_tsv(tmp_path):
     df = synth("nn", n_targets=2, per=2)
     D.write_pred_tsv(df, np.ones((len(df), 2)), tmp_path / "p.tsv")
-    assert (tmp_path / "p.tsv").read_text().splitlines()[0] == "ContextID\tModAvg\tHeadAvg"
+    lines = (tmp_path / "p.tsv").read_text().splitlines()
+    assert len(lines) == len(df) and lines[0] == f"{df.context_id[0]}\t1.000000\t1.000000"   # official: NO header
 
 
 @pytest.mark.parametrize("args,expect", [

@@ -246,11 +246,30 @@ def targets_matrix(df):
     return y, ym
 
 
-def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg, seed: int, log=print, backbone=None,
+def _norm(df, y, ym, tr_idx, task_ids):
+    """z-score stats per (task, column) from TRAIN rows only -> {"mu": {t: [c0, c1]}, "sd": {...}} (t = 0 NN, 1 PV)."""
+    mu, sd = {}, {}
+    for t in (0, 1):
+        mu[t], sd[t] = [0.0, 0.0], [1.0, 1.0]
+        for c in (0, 1):
+            sel = tr_idx[(task_ids[tr_idx] == t) & (ym[tr_idx, c] > 0)]
+            mu[t][c] = float(y[sel, c].mean()) if len(sel) else 0.0
+            sd[t][c] = float(y[sel, c].std()) if len(sel) > 1 and y[sel, c].std() > 0 else 1.0
+    return {"mu": mu, "sd": sd}
+
+
+def norm_rows(norm, task_ids):
+    """(n,2) mean and sd rows for the given task ids (keys may be str after a json round trip)."""
+    g = lambda d, t: d[t] if t in d else d[str(t)]  # noqa: E731
+    mu = np.array([g(norm["mu"], int(t)) for t in task_ids], float).reshape(-1, 2)
+    sd = np.array([g(norm["sd"], int(t)) for t in task_ids], float).reshape(-1, 2)
+    return mu, sd
+
+
+def train_model(tok, df, enc, tr_idx, model_name, variant, cfg: TrainCfg, seed: int, log=print, backbone=None,
                 device=None, loss_cols=(1, 1), max_steps=None):
-    """Train on rows tr_idx, predict rows te_idx.  Returns (pred (len(te),2) in rating units, info dict).
-    loss_cols: which outputs get a loss ((1,0) = NN modifier only, (0,1) = NN head only; PV always uses column 0
-    as its only output, so a head-only model must be run on NN rows only).  max_steps: smoke gate only."""
+    """Train on rows tr_idx of df.  Returns (model on `device`, norm, info).  The operations and their order are the
+    ones of the C2-C4 fit_predict (same seeding, same batches), so fit_predict numerics are unchanged."""
     import torch
     from torch import nn
     seed_all(seed)
@@ -259,14 +278,8 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
     y, ym = targets_matrix(df)
     ym = ym * np.asarray(loss_cols, float)[None, :]
     task_ids = df["task"].map(TASK_ID).to_numpy()
-    # z-score per (task, column) with TRAIN stats only
-    mu, sd = {}, {}
-    for t in (0, 1):
-        for c in (0, 1):
-            sel = tr_idx[(task_ids[tr_idx] == t) & (ym[tr_idx, c] > 0)]
-            mu[t, c] = float(y[sel, c].mean()) if len(sel) else 0.0
-            sd[t, c] = float(y[sel, c].std()) if len(sel) > 1 and y[sel, c].std() > 0 else 1.0
-    mu_row = np.array([[mu[t, 0], mu[t, 1]] for t in task_ids]); sd_row = np.array([[sd[t, 0], sd[t, 1]] for t in task_ids])
+    norm = _norm(df, y, ym, tr_idx, task_ids)
+    mu_row, sd_row = norm_rows(norm, task_ids)
     yz = (y - mu_row) / sd_row
 
     seed_all(seed)  # heads are initialised right after the backbone load: seed them explicitly
@@ -303,22 +316,93 @@ def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg
         if nb:
             final_loss = tot / nb
         log(f"  epoch {ep + 1}/{cfg.epochs} train_loss {tot / max(nb, 1):.4f} t={time.time() - t0:.0f}s")
-    model.eval(); preds = np.zeros((len(te_idx), 2))
-    order = np.argsort([len(enc["input_ids"][i]) for i in te_idx])
+    model.eval()
+    del opt
+    return model, norm, {"train_s": time.time() - t0, "final_loss": float(final_loss), "steps": step}
+
+
+def predict_rows(model, tok, df, enc, idx, norm, cfg: TrainCfg, device=None, batch: int = 64):
+    """Predict rows idx of df (rating units, (len(idx), 2)) with a trained model in eval mode.  fp16 autocast on CUDA
+    (as in training), fp32 on CPU."""
+    import torch
+    device = device or next(model.parameters()).device.type
+    use_amp = cfg.fp16 and device == "cuda"
+    task_ids = df["task"].map(TASK_ID).to_numpy()
+    idx = np.asarray(idx)
+    preds = np.zeros((len(idx), 2))
+    order = np.argsort([len(enc["input_ids"][i]) for i in idx])
+    model.eval()
     with torch.no_grad():
-        for s in range(0, len(order), 64):
-            ii = te_idx[order[s:s + 64]]
-            b = _collate(enc, ii, pad, None, None, task_ids)
+        for s in range(0, len(order), batch):
+            ii = idx[order[s:s + batch]]
+            b = _collate(enc, ii, tok.pad_token_id, None, None, task_ids)
             b = {k: v.to(device) for k, v in b.items()}
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
                 out = model(**model_inputs(b))
-            preds[order[s:s + 64]] = out.float().cpu().numpy()
-    preds = preds * sd_row[te_idx] + mu_row[te_idx]
+            preds[order[s:s + batch]] = out.float().cpu().numpy()
+    mu, sd = norm_rows(norm, task_ids[idx])
+    preds = preds * sd + mu
     if not np.isfinite(preds).all():
         raise FloatingPointError("non-finite predictions")
+    return preds
+
+
+def fit_predict(tok, df, enc, tr_idx, te_idx, model_name, variant, cfg: TrainCfg, seed: int, log=print, backbone=None,
+                device=None, loss_cols=(1, 1), max_steps=None):
+    """Train on rows tr_idx, predict rows te_idx.  Returns (pred (len(te),2) in rating units, info dict).
+    loss_cols: which outputs get a loss ((1,0) = NN modifier only, (0,1) = NN head only; PV always uses column 0
+    as its only output, so a head-only model must be run on NN rows only).  max_steps: smoke gate only."""
+    import torch
+    model, norm, info = train_model(tok, df, enc, tr_idx, model_name, variant, cfg, seed, log, backbone, device,
+                                    loss_cols, max_steps)
+    dev = next(model.parameters()).device.type
+    t0 = time.time() - info["train_s"]
+    preds = predict_rows(model, tok, df, enc, te_idx, norm, cfg, dev)
     info = {"train_s": time.time() - t0, "pred_sd": float(preds[:, 0].std()), "collapsed": bool(preds[:, 0].std() < 0.02),
-            "final_loss": float(final_loss), "steps": step}
-    del model, opt
-    if device == "cuda":
+            "final_loss": info["final_loss"], "steps": info["steps"]}
+    del model
+    if dev == "cuda":
         torch.cuda.empty_cache()
     return preds, info
+
+
+# ---------------------------------------------------------------- final fit: trainable-state save / load (fp16)
+FROZEN_KEY = "word_embeddings"   # cfg.freeze_word_emb: these weights never change, the base checkpoint supplies them
+
+
+def trainable_state(model) -> dict:
+    """Every tensor of the model state except the frozen word embeddings; floating tensors in fp16, contiguous
+    copies (safetensors refuses shared storage).  Heads included."""
+    import torch
+    out = {}
+    for k, v in model.state_dict().items():
+        if FROZEN_KEY in k:
+            continue
+        v = v.detach().cpu()
+        out[k] = (v.half() if torch.is_floating_point(v) else v).contiguous().clone()
+    return out
+
+
+def save_trainable(model, path) -> int:
+    from safetensors.torch import save_file
+    st = trainable_state(model)
+    save_file(st, str(path))
+    return sum(v.numel() for v in st.values())
+
+
+def load_trainable(base_name_or_path: str, path, variant: str = "span", cfg: TrainCfg | None = None, backbone=None):
+    """Fresh model = base checkpoint (fp32) + the saved trainable state (cast back to fp32).  The only keys allowed
+    to come from the base are the frozen word embeddings; anything else missing/unexpected raises."""
+    import torch
+    from safetensors.torch import load_file
+    cfg = cfg or TrainCfg()
+    cfg = TrainCfg(**{**cfg.__dict__, "grad_ckpt": False})
+    model = build_model(base_name_or_path, variant, cfg, backbone=backbone)
+    sd = {k: (v.float() if torch.is_floating_point(v) else v) for k, v in load_file(str(path)).items()}
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    bad = [k for k in missing if FROZEN_KEY not in k]
+    if bad or unexpected:
+        raise RuntimeError(f"trainable state does not match the base model: missing {bad[:5]}, unexpected {unexpected[:5]}")
+    if not any(FROZEN_KEY in k for k in missing):
+        raise RuntimeError("expected the word embeddings to come from the base checkpoint")
+    return model.eval()

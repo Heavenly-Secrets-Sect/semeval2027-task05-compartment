@@ -1,24 +1,23 @@
 # Run manifest for the message-talisman Kaggle bot (see message-talisman/docs/kaggle-ci).
-# Round C4 / tag c4-r1 (BUILT 2026-12-06, NOT released): stage c4_r1, 6 sessions (src/compartment/c4.py job_list;
-# cycles.md C4).  Pre-registered in PROTOCOL.md before any C4 result: H4 (ens_mdeb_xlmrl vs mdeberta on 8 seeds) and
-# H5 (context vs target-string-only on PV).  No separate r0: EVERY session starts with an end-to-end self-smoke of its
-# own families (real model load -> 2 train steps in train mode at the real micro-batch, padded to the real max_len ->
-# predict -> real scorer -> partial zip read back) and exits non-zero within minutes on any FAIL.
-#   s1 mdeberta span multi s314/555/1234 (H4) + per-language s314/555/1234 (H3, 8 seeds) + mdeberta pd_pooled x5   ~3.4 h
-#   s2 xlmr-large span multi s314/555/1234 (H4) + gbm_lex/gbm_ctx s314/555/1234 on the CPU                        ~2.1 h
-#   s3 mdeberta nn_sep, nn_joint, pv_bimulti, xling_en2de, xling_de2en, 5 seeds each (Table 3)                   ~3.6 h
-#   s4 mdeb_span_noctx 8 seeds (H5) + mdeberta cls 5 seeds                                                     ~3.0 h
-#   s5 fine-tuned span multi: multilingual-e5-large, LaBSE, 3 seeds each                                        ~2.6 h
-#   s6 frozen Qwen2.5-7B + Llama-3.1-8B (4-bit, GATED Llama: HF_TOKEN) + ridge; xlmr-large cls 3 seeds          ~3.1 h
-# (planned wall = setup/smoke 0.6 h + prior unit sum / 2 GPUs; priors are the C2/C3 maxima or conservative guesses)
-# Harness: budget_hours 11.5 (Kaggle limit 12 h) -> HARD_STOP = start + 10.25 h; nothing starts past it; rolling
-# *_partial.zip after every unit; a session with a missing/failed job exits 5 (its zip is still written).
-notebook: compartment-ci        # dedicated CI slug; never reuse a hand-run notebook
-sessions: 6
+# FINAL FIT, tag ff-r1 (BUILT 2026-12-12, NOT released): stage ff_r1, 1 GPU session (src/compartment/ff.py; cycles.md FF;
+# PROTOCOL.md 2026-12-12 entry, written before any final-fit result).
+#   s1  mdeberta-v3-base + xlm-roberta-large span multi, each fitted on ALL training rows (4 sets) with the 8 seeds
+#       42/123/2024/7/99/314/555/1234 (16 fits, 2 GPUs claim them dynamically); per fit: sanity check (+1 retry),
+#       fp16 trainable state (word embeddings come from the base revision), reload check, upload to the PRIVATE repo
+#       kietnt0603/semeval2027-task05-finalfit (verified); trial predictions for both candidate systems
+#       (official files, no header, zipped); MANIFEST.json + trial inputs uploaded for the test stage.
+#   about 3.4 GPU-h unit sum (priors: C2-C4 fold units x 1.25 + reload/upload), planned wall about 2.3 h on 2xT4.
+# Self-smoke of the real path first (train mode, real micro-batch, longest rows at max_len, fp16 save + reload, HF
+# upload of a tiny file + the smoke fits under smoke/ then deleted, official writer + validator, partial zip): exits
+# non-zero within minutes on any FAIL.  Harness: budget_hours 11.5 -> HARD_STOP = start + 10.25 h; partial zip after
+# every fit; exit 5 on a missing fit / missing trial / failed MANIFEST upload.
+# The test-time stage (CPU) has its own manifest: configs/kaggle-run.ff_test.yml (copy it over this file on test day).
+notebook: compartment-ff        # own slug: never collides with the c4-r1 notebooks still running on compartment-ci
+sessions: 1
 accelerator: gpu       # 2 x Tesla T4
-internet: true         # needed to clone the repo, pip and download models/datasets (offline after the prefetch)
+internet: true         # clone, pip, base models, HF uploads
 budget_hours: 11.5     # bot hard limit = 12 h; BUDGET_HOURS below must equal this value
-est_hours: 3.6         # per session wall, central; longest = s3 (about 3.6 h)
+est_hours: 2.3
 setup: ""
-run: "STAGE=c4_r1 BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
-secrets: ["HF_TOKEN"]   # bot-injected: private dataset kietnt0603/semeval2027-task05-compartment-data + gated Llama-3.1-8B prefetch; unset before any training
+run: "STAGE=ff_r1 BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
+secrets: ["HF_TOKEN"]   # WRITE-scoped token (D2): private data download + private final-fit repo uploads; kept only in a 0600 file outside the result dir

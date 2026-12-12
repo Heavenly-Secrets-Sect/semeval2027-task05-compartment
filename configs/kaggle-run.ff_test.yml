@@ -1,0 +1,17 @@
+# TEST-TIME manifest (stage ff_test, CPU).  NOT active: on test day copy it over kaggle-run.yml, commit, release ff-r2.
+# Before that (STATUS.md "Test day"): (1) configs/ff_final_system.json decided at the c4-r1 ingest and committed;
+# (2) the four released test files uploaded to the private dataset kietnt0603/semeval2027-task05-compartment-data
+#     under test/ (names as released: en-nn-*.tsv, en-pv-*.tsv, de-nn-*.tsv, de-pv-*.tsv).
+# The session downloads the 16 (or 8) fitted models from kietnt0603/semeval2027-task05-finalfit, predicts every test
+# row on the CPU, writes en-nn/en-pv/de-nn/de-pv-pred.tsv (no header) and test_<system>.zip, validated against the
+# input ids.  Self-smoke first: one model must reproduce its ff-r1 GPU probe predictions within 0.05.
+# PHASE=trial instead of test = practice fallback (trial predictions for both candidate systems on the CPU).
+notebook: compartment-fftest
+sessions: 1
+accelerator: none      # CPU session (starts fast during the T4 shortage); a GPU would also work
+internet: true
+budget_hours: 11.5
+est_hours: 2.0         # guess: 16 models x 2,555 rows on a 4-core CPU (mdeberta ~2 min, xlmr-large ~5 min each)
+setup: ""
+run: "STAGE=ff_test PHASE=test BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
+secrets: ["HF_TOKEN"]

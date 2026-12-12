@@ -103,13 +103,72 @@ def validate(df: pd.DataFrame, expected_rows: int | None = None) -> list[str]:
     return p
 
 
+# ------------------------------------------------------------------ test / trial inputs and the official submission file
+# Official format (Codabench 17971, Data page "Submission format", read 2026-12-12): one zip of
+# `[language]-[task]-pred.tsv` files, NO header, tab-separated; NN: ContextID, modifier prediction, head prediction;
+# PV: ContextID, single prediction.  Test files have the training columns minus every *Avg / *Std column.
+ID_COLS = {"nn": ["ContextID", "Compound", "Mod", "Head", "Context"], "pv": ["ContextID", "ParticleVerb", "Base", "Particle", "Context"]}
+GOLD_COLS = {"nn": ["ModAvg", "HeadAvg"], "pv": ["Avg"]}
+
+
+def pred_filename(lang: str, task: str) -> str:
+    if lang not in LANGS or task not in TASKS:
+        raise ValueError(f"unknown set {lang}-{task}")
+    return f"{lang}-{task}-pred.tsv"
+
+
+def read_input(path: str | Path, lang: str, task: str, unescape: bool = True) -> pd.DataFrame:
+    """Read a trial/test (or train) file into the unified frame.  Gold columns are optional (absent in test):
+    y1/y2 are NaN then.  Same quoting/unescaping as the training loader."""
+    df = pd.read_csv(path, sep="\t", quoting=csv.QUOTE_NONE, dtype={"ContextID": str}, keep_default_na=False,
+                     encoding="utf-8")
+    missing = [c for c in ID_COLS[task] if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path}: missing columns {missing}; got {list(df.columns)}")
+    raw = df.copy()
+    for c in NN_COLS if task == "nn" else PV_COLS:
+        if c not in raw.columns:
+            raw[c] = np.nan
+    out = to_unified(raw[NN_COLS if task == "nn" else PV_COLS], lang, task, unescape)
+    if out["context_id"].duplicated().any():
+        raise ValueError(f"{path}: duplicated ContextID")
+    return out
+
+
+def find_inputs(d: str | Path, split: str | None = None) -> dict[tuple[str, str], Path]:
+    """Find `<lang>-<task>-<split>.tsv` files under d (recursively; any split name when split is None, never
+    `train` or `pred`).  Raises on two candidates for one set."""
+    found: dict[tuple[str, str], Path] = {}
+    for p in sorted(Path(d).rglob("*.tsv")):
+        parts = p.stem.split("-")
+        if len(parts) < 3 or parts[0] not in LANGS or parts[1] not in TASKS or p.name.startswith("."):
+            continue
+        sp = "-".join(parts[2:])
+        if sp in ("train", "pred") or (split is not None and sp != split):
+            continue
+        k = (parts[0], parts[1])
+        if k in found:
+            raise ValueError(f"two input files for {k[0]}-{k[1]}: {found[k]} and {p}")
+        found[k] = p
+    return found
+
+
 def write_pred_tsv(df: pd.DataFrame, preds: np.ndarray, path: str | Path) -> None:
-    """UNVERIFIED submission layout (no official format file seen).  Writes ContextID plus the
-    rating column(s) named like the training file.  Re-check against the Codabench trial/format
-    files before the evaluation phase."""
+    """Write one official prediction file: NO header, tab-separated, one line per row of df in df order.
+    NN: ContextID<TAB>modifier<TAB>head; PV: ContextID<TAB>prediction.  preds: (n, 2) for NN, (n,) / (n, 1) / (n, 2)
+    for PV (column 0 is used)."""
     preds = np.asarray(preds, dtype=float)
-    if df["task"].iloc[0] == "nn":
-        out = pd.DataFrame({"ContextID": df["context_id"], "ModAvg": preds[:, 0], "HeadAvg": preds[:, 1]})
-    else:
-        out = pd.DataFrame({"ContextID": df["context_id"], "Avg": preds.reshape(-1)})
-    out.to_csv(path, sep="\t", index=False, float_format="%.6f")
+    if preds.ndim == 1:
+        preds = preds[:, None]
+    if len(preds) != len(df):
+        raise ValueError(f"{len(preds)} predictions for {len(df)} rows")
+    nn = df["task"].iloc[0] == "nn"
+    cols = preds[:, :2] if nn else preds[:, :1]
+    if nn and cols.shape[1] != 2:
+        raise ValueError("NN needs two prediction columns (modifier, head)")
+    if not np.isfinite(cols).all():
+        raise ValueError("non-finite predictions")
+    ids = df["context_id"].astype(str).tolist()
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        for cid, row in zip(ids, cols):
+            fh.write("\t".join([cid] + [f"{v:.6f}" for v in row]) + "\n")
