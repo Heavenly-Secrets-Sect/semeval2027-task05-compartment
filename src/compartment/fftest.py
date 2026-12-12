@@ -106,7 +106,10 @@ def device():
 
 
 def needed_models(manifest: dict, systems) -> list[str]:
-    members = sorted({m for s in systems for m in ff.SYSTEMS[s]}, key=lambda m: ff.MEMBERS.index(m))
+    """mdeberta FIRST: it is the required member (fewer than MIN_SEEDS = no submission) and the fallback system, so a
+    session cut short by the deadline still leaves a submittable mdeberta prediction set."""
+    order = ("mdeberta", "xlmr-large")
+    members = sorted({m for s in systems for m in ff.SYSTEMS[s]}, key=order.index)
     by = manifest["models"]
     return [u for m in members for s in ff.SEEDS8 for u in [ff.uid(m, s)] if u in by]
 

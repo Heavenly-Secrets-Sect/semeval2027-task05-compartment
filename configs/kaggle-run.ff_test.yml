@@ -11,7 +11,7 @@ sessions: 1
 accelerator: none      # CPU session (starts fast during the T4 shortage); a GPU would also work
 internet: true
 budget_hours: 11.5
-est_hours: 2.0         # guess: 16 models x 2,555 rows on a 4-core CPU (mdeberta ~2 min, xlmr-large ~5 min each)
+est_hours: 4.0         # guess: 16 models x 2,555 rows (~45 tokens) fp32 on 4 vCPU: mdeberta ~5-8 min, xlmr-large ~15-25 min each (+ loads)
 setup: ""
 run: "STAGE=ff_test PHASE=test BUDGET_HOURS=11.5 bash run_kaggle.sh {session}"
 secrets: ["HF_TOKEN"]
